@@ -107,8 +107,12 @@ def table_legend(use_charges, *, has_variance):
         'MAE         : mean of the above over all molecules in the fraction',
         'MAX         : max of the above over all molecules in the fraction',
         'frac        : fraction of the training set actually used to fit the model being evaluated',
-        *(['correlation : Pearson correlation between "baselined" and "pred var" across the fraction\'s molecules'] if has_variance else []),
-        *(['calibration : mean[(c - c0)^T M (c - c0)] / mean[Tr(Sigma_c* M)]'] if has_variance else []),
+        *(['correlation : Pearson correlation, over the fraction\'s molecules, between the observed "absolute"',
+           '              error and the predicted Tr(Sigma_c* M) + sigma_rho^2 n. Both absolute, on purpose:',
+           '              see the note below.',
+           'ceiling     : the largest correlation a perfectly calibrated model could reach on this test set',
+           'spearman    : rank correlation of the same two quantities',
+           'calibration : mean[(c - c0)^T M (c - c0)] / mean[Tr(Sigma_c* M) + sigma_rho^2 n]'] if has_variance else []),
         'where',
         'c    = predicted coefficients',
         'c0   = reference (ab initio) coefficients',
@@ -122,7 +126,27 @@ def table_legend(use_charges, *, has_variance):
         'making it the most meaningful measure of model error.',
         *(['',
            'Calibration is a diagnostic of the model\'s uncertainty quantification: 1.0 is perfect, < 1 means the model',
-           'reports more uncertainty than it needs, > 1 that it reports too little.'] if has_variance else []),
+           'reports more uncertainty than it needs, > 1 that it reports too little.',
+           'Its denominator is the predicted variance of the *observed* coefficients c0, so it carries the',
+           'observation noise sigma_rho^2 n = sigma_p^2 lambda n on top of Tr(Sigma_c* M). How much it adds follows',
+           'lambda: negligible at lambda = 1e-6, but at the lambda a marginal-likelihood or variational fit selects it',
+           'can exceed the trace several times over, and calibration ~ 1 is then carried by a term that does nothing',
+           'but count basis functions. Setting prior_scale = cv drives this number to 1 on the calibration molecules',
+           'by construction; away from them it stays a genuine held-out diagnostic.',
+           '',
+           'The correlation is computed on the absolute error and variance rather than on the printed "baselined" and',
+           '"pred var" columns, which divide by almost the same per-molecule norm -- the reference',
+           '(c0 - c_av)^T M (c0 - c_av) against the predicted (c - c_av)^T M (c - c_av). Those two denominators agree',
+           'to better than 1% in correlation, so correlating one ratio against the other credits the model for a',
+           'divisor the two share and can lift the number several-fold above what the uncertainties actually earn.',
+           '',
+           'Read the correlation against the ceiling printed beside it, never against 1. The observed error is a',
+           'quadratic form in a Gaussian, so it scatters about the predicted variance as a weighted chi-square even',
+           'when Sigma_c* is exact; that scatter, together with how little Tr(Sigma_c* M) varies across a homogeneous',
+           'test set, caps the attainable correlation at a few tenths. correlation ~ ceiling means the uncertainties',
+           'are as informative as this test set permits; correlation << ceiling, and a fortiori a negative one, means',
+           'they are not. The reliability table is the sharper test: averaging within a bin cancels the chi-square',
+           'scatter, so a ratio drifting monotonically across bins is systematic miscalibration and not noise.'] if has_variance else []),
         '',
         ])
 
@@ -139,9 +163,13 @@ def load_variances(o, p, training, frac):
     Returns:
         tuple[dict[int, float] | None, dict[int, float] | None]: Mappings from dataset molecule index
         to (a) the dimensionless predicted variance relative to the baselined density, as a
-        percentage, and (b) the raw Tr(Sigma_c* M) in Hartree, used for the calibration check. Both
-        are None if the regression model is not a GP or variance.py hasn't been run yet for this subset/fraction;
-        the second alone is None for CSVs written before var_absolute was recorded.
+        percentage, and (b) the predicted variance of the *observed* coefficients in Hartree, used
+        for the calibration check: Tr(Sigma_c* M) plus the var_noise column, which is the
+        sigma_rho^2 M^-1 of main.pdf Eq. 15 contracted with the same metric. Both are None if the
+        regression model is not a GP or variance.py hasn't been run yet for this subset/fraction;
+        the second alone is None for CSVs written before var_absolute was recorded. var_noise is
+        taken as zero when absent, i.e. for CSVs predating the column; variance.py writes it for
+        both GP models, gpr_PITC carrying the same sigma_rho^2/sigma_p^2 inside its Lambda_i.
     """
     if not o.is_gpr:
         return None, None
@@ -151,9 +179,10 @@ def load_variances(o, p, training, frac):
         return None, None
     var_df = pd.read_csv(path)
     relative = dict(zip(var_df['mol_idx'], var_df['var_relative'], strict=True))
-    absolute = (dict(zip(var_df['mol_idx'], var_df['var_absolute'], strict=True))
-                if 'var_absolute' in var_df.columns else None)
-    return relative, absolute
+    if 'var_absolute' not in var_df.columns:
+        return relative, None
+    total = var_df['var_absolute'] + var_df.get('var_noise', 0.0)
+    return relative, dict(zip(var_df['mol_idx'], total, strict=True))
 
 
 def evaluate_molecule(o, p, df, atomic_numbers, averages, norms, N_all, pred, imol, itest, npred, pred_var):
@@ -286,26 +315,134 @@ def get_settings_quiet(return_args):
         logging.disable(logging.NOTSET)
 
 
+def rank_correlation(a, b):
+    """Spearman rank correlation, tied ranks averaged.
+
+    Args:
+        a (np.ndarray): First quantity.
+        b (np.ndarray): Second quantity, paired with a.
+
+    Returns:
+        float: The rank correlation.
+    """
+    return float(np.corrcoef(pd.Series(a).rank(), pd.Series(b).rank())[0, 1])
+
+
+def correlation_ceiling(obs_abs, pred_abs):
+    """The largest error/variance correlation a perfectly calibrated model could reach here.
+
+    (c - c0)^T M (c - c0) is a quadratic form in a Gaussian, so even an exact Sigma_c* does not
+    predict it -- only its mean. In the eigenbasis of Sigma_c*^(1/2) M Sigma_c*^(1/2),
+
+        e = sum_k lambda_k z_k^2,   E[e] = v = Tr(Sigma_c* M) + sigma_rho^2 n,
+        Var(e | v) = 2 sum_k lambda_k^2 = 2 v^2 / n_eff,   n_eff = (sum lambda)^2 / sum lambda^2,
+
+    a weighted chi-square about v with n_eff degrees of freedom. Feeding that irreducible scatter
+    into the definition of the Pearson coefficient gives
+
+        corr(e, v) = [1 + 2 E[v^2] / (n_eff Var(v))]^(-1/2),
+
+    which collapses when the predicted variances resemble one another (small Var(v)) or the metric
+    concentrates the error on few directions (small n_eff). Both hold for the Coulomb metric on a
+    chemically homogeneous test set, so the ceiling is usually a few tenths: a correlation of 1 is
+    not a target the model could hit however good it were.
+
+    n_eff comes from the observed spread of e/v, whose *squared coefficient of variation* is
+    2/n_eff for a calibrated model. The relative spread and not the raw variance, because an
+    overall mis-scaling of sigma_p^2 multiplies every e/v by the same factor: taking the variance
+    alone would then read a badly calibrated model as having a huge n_eff and report a ceiling of
+    1, exactly where the ceiling is least trustworthy. Misspecification still inflates the spread,
+    so the estimate errs low -- it lowers the ceiling, flattering the model rather than accusing
+    it.
+
+    Args:
+        obs_abs (np.ndarray): Per-molecule observed (c - c0)^T M (c - c0).
+        pred_abs (np.ndarray): Per-molecule predicted Tr(Sigma_c* M) + sigma_rho^2 n.
+
+    Returns:
+        float: The ceiling, or nan when it is undetermined -- no molecules, a non-positive
+        predicted variance or mean error, or no spread in the predictions or in their ratio to the
+        error (a single molecule lands in the latter).
+    """
+    if pred_abs.size == 0 or np.any(pred_abs <= 0.0):
+        return float('nan')
+    var_pred = pred_abs.var()
+    ratio = obs_abs/pred_abs
+    if var_pred <= 0.0 or ratio.var() <= 0.0 or ratio.mean() <= 0.0:
+        return float('nan')
+    n_eff = 2.0*ratio.mean()**2/ratio.var()
+    return float(1.0/np.sqrt(1.0 + 2.0*np.mean(pred_abs**2)/(n_eff*var_pred)))
+
+
+MIN_PER_BIN = 5   # fewer than this and a bin mean is chi-square noise rather than a trend
+MIN_BINS = 2      # one bin cannot show a drift across the predicted-variance range
+
+
+def reliability_lines(obs_abs, pred_abs, nbins=5):
+    """Bin molecules by predicted variance and compare each bin's mean error against it.
+
+    This is the diagnostic the correlation cannot be: averaging inside a bin cancels the
+    chi-square scatter that caps corr(e, v) (see correlation_ceiling), leaving the systematic
+    question of whether the molecules the model calls uncertain really are the harder ones. A
+    calibrated model gives ratio ~ 1 in every bin; a ratio rising from the low-variance bin to the
+    high-variance one means the spread of Sigma_c* is too narrow to span the errors, and one
+    falling across the bins means the model is most confident where it is worst.
+
+    Args:
+        obs_abs (np.ndarray): Per-molecule observed (c - c0)^T M (c - c0).
+        pred_abs (np.ndarray): Per-molecule predicted Tr(Sigma_c* M) + sigma_rho^2 n.
+        nbins (int): Requested number of bins, reduced to keep at least MIN_PER_BIN molecules in
+            each.
+
+    Returns:
+        list[str]: The table's lines, or [] when there are too few molecules to bin meaningfully.
+    """
+    nbins = min(nbins, len(obs_abs)//MIN_PER_BIN)
+    if nbins < MIN_BINS:
+        return []
+    order = np.argsort(pred_abs)
+    lines = ['',
+             '   RELIABILITY   (molecules binned by predicted variance; ratio = 1 is perfect)',
+             f'   {"bin":>3}  {"n":>4}  {"<predicted>":>12}  {"<observed>":>12}  {"ratio":>6}']
+    for ibin, idx in enumerate(np.array_split(order, nbins), start=1):
+        pred, obs = pred_abs[idx].mean(), obs_abs[idx].mean()
+        lines.append(f'   {ibin:>3}  {len(idx):>4}  {pred:>12.2e}  {obs:>12.2e}  {obs/pred:>6.2f}')
+    return lines
+
+
 def variance_diagnostics(bl_errors, pred_vars, obs_abs, pred_abs, npred):
     """Format the predictive-variance diagnostics appended to the `frac=` line.
+
+    They are computed on the absolute (Hartree) error and variance, not on the printed "baselined"
+    and "pred var" columns: those divide by almost the same per-molecule norm -- the reference
+    (c0 - c_av)^T M (c0 - c_av) against the predicted (c - c_av)^T M (c - c_av) -- so correlating
+    one ratio against the other credits the model for a divisor the two share. Only when
+    var_absolute is missing from the CSV (see load_variances) is the relative correlation reported
+    instead, labelled as the inflated number it is.
 
     Args:
         bl_errors (list[float]): Per-molecule baselined errors, empty when no variance is available.
         pred_vars (list[float]): Per-molecule relative predicted variances, paired with bl_errors.
         obs_abs (list[float]): Per-molecule observed (c - c0)^T M (c - c0), empty when var_absolute
             is not in the CSV.
-        pred_abs (list[float]): Per-molecule predicted Tr(Sigma_c* M), paired with obs_abs.
+        pred_abs (list[float]): Per-molecule predicted Tr(Sigma_c* M) + sigma_rho^2 n, paired with
+            obs_abs.
         npred (int): Number of molecules in this fraction.
 
     Returns:
         str: The formatted diagnostics, each prefixed by three spaces, or '' when unavailable.
     """
     parts = []
-    if pred_vars:
-        corr = np.corrcoef(bl_errors, pred_vars)[0, 1] if npred > 1 else float('nan')
-        parts.append(f'correlation = {corr:.2f}')
     if pred_abs:
-        parts.append(f'calibration = {np.mean(obs_abs)/np.mean(pred_abs):.2e}')
+        obs, pred = np.asarray(obs_abs), np.asarray(pred_abs)
+        if npred > 1:
+            parts += [f'correlation = {np.corrcoef(obs, pred)[0, 1]:.2f}',
+                      f'ceiling = {correlation_ceiling(obs, pred):.2f}',
+                      f'spearman = {rank_correlation(obs, pred):.2f}']
+        parts.append(f'calibration = {obs.mean()/pred.mean():.2e}')
+    elif pred_vars and npred > 1:
+        corr = np.corrcoef(bl_errors, pred_vars)[0, 1]
+        parts.append(f'correlation (relative, inflated) = {corr:.2f}')
     return ''.join(f'   {part}' for part in parts)
 
 
@@ -338,9 +475,8 @@ def main():  # noqa: D103
 
         total = Error()
         max_error = Error()
-        # pred var is E[dc^T M dc] over the same baselined norm and the same metric, so "baselined"
-        # is its like-for-like partner: this correlation is a calibration check, not a comparison
-        # across metrics.
+        # The relative pair feeds the printed columns; the absolute pair feeds the diagnostics,
+        # which must not inherit the denominator "baselined" and "pred var" nearly share.
         bl_errors, pred_vars, rows = [], [], []
         obs_abs, pred_abs = [], []
         for itest, imol in enumerate(pred_configs):
@@ -371,6 +507,8 @@ def main():  # noqa: D103
         print(summary_line('MAE', total, headers, widths, separators, var_value=mean_var))
         print(summary_line('MAX', max_error, headers, widths, separators, var_value=max_var))
         print(f"frac={frac}", corr_extra)
+        for line in reliability_lines(np.asarray(obs_abs), np.asarray(pred_abs)):
+            print(line)
 
     print(table_legend(o.use_charges, has_variance=any_variance), end='')
 

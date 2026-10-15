@@ -115,6 +115,10 @@ def main():  # noqa: D103
         # fraction has its own value.
         sigma_p2 = prior_scale(o, p, frac)
         lam = dtc_lambda(o, p, frac) if o.regression_model==GPR_DTC else None
+        # sigma_rho^2/sigma_p^2, which both models have even though only DTC's Eq. 22 shows it:
+        # gpr_PITC puts it inside Lambda_i = D_i + eta*M_i^-1 during assembly. Only the var_noise
+        # column needs it, the covariance itself being the model's own business.
+        noise_ratio = dtc_lambda(o, p, frac)
 
         if not args.extra:
             test_configs = subsets.get_training(frac) if args.training else subsets.get_test()
@@ -140,10 +144,16 @@ def main():  # noqa: D103
                 rho_bl_coul = density_self_repulsion(remove_averages(basis.index(atoms), coeffs, av_coefs), metric)
             # var_absolute is kept alongside the normalised column so compute_error.py can compare it
             # against the observed (c - c0)^T M (c - c0) on held-out molecules (the calibration check).
-            traces.append((imol, var_coul/rho_bl_coul * 100.0, var_coul))
+            # var_noise = Tr(M sigma_rho^2 M^-1) = sigma_p^2 lambda n completes that comparison: the
+            # observed error is measured against c~, which Eq. 15 says carries the observation noise
+            # on top of the latent c_* that Eq. 22 describes. It belongs to the calibration check
+            # only, not to var_relative/var_absolute, which report the model's own uncertainty about
+            # the density it predicts.
+            noise = sigma_p2*noise_ratio*basis.nao_for_mol(atoms)
+            traces.append((imol, var_coul/rho_bl_coul * 100.0, var_coul, noise))
         nprofiled += len(test_configs)
 
-        pd.DataFrame(traces, columns=['mol_idx', 'var_relative', 'var_absolute']).to_csv(
+        pd.DataFrame(traces, columns=['mol_idx', 'var_relative', 'var_absolute', 'var_noise']).to_csv(
             p.var_trace.format(subset=subset, train_frac=frac), index=False)
 
     timer.report(f'variance.py: {nprofiled} {subset} molecule(s), '
