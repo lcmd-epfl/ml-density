@@ -111,6 +111,14 @@ print_timing_summary() {
     echo "[TIMING] Slowest step: ${max_name} -- $(fmt_dur "$max_dur") (${max_dur}s,$(awk "BEGIN {printf \"%.1f\", ($max_dur / $SECONDS) * 100}")%)"
 }
 
+# --- config reader: the last `<key> = <value>` in the config, stripped of comments, or '' if
+# the key is absent (so an unset option reads as empty and the step is skipped). ---
+cfg_option() {
+    awk -F= -v key="$1" '
+        $1 ~ "^[ \t]*"key"[ \t]*$" { v=$2; sub(/#.*/, "", v); gsub(/^[ \t]+|[ \t]+$/, "", v) }
+        END { print v }' "$cfg"
+}
+
 # --- training pipeline (full GPR) ---
 run_step "preprocess"                    "$src/preprocess.py --config=$cfg"                         # baseline coeffs, process metric, projections
 run_step "training_selection"            "$src/training_selection.py --config=$cfg"                 # random train/test split (seed, train_size)
@@ -119,9 +127,13 @@ run_step "select_reference_environments" "$src/select_reference_environments.py 
 run_step "power_spectra_reference"       "$src/power_spectra_reference.py --config=$cfg"            # reference power spectra
 run_step "kernel_mm"                     "$src/kernel_mm.py --config=$cfg"                          # K_MM
 run_step "kernel_nm"                     "$MPI $src/kernel_nm.py --config=$cfg"                     # K_NM (MPI)
+if [ "$(cfg_option regularisation)" = "vte" ]; then
+run_step "variational_term"              "$src/variational_term.py --config=$cfg"                   # Titsias trace T = Tr(M_T(K_TT - Q_TT)), read by `regularisation = vte`
+fi
 run_step "get_matrices"                  "$MPI $src/get_matrices.py -b --config=$cfg"               # full GPR: -b builds A and B (MPI)
 run_step "regression"                    "$src/regression.py --config=$cfg"                         # solve -> weights (+ GP Cholesky)
 run_step "prediction"                    "$src/prediction.py --config=$cfg"                         # predict test-set coefficients
+run_step "prior_scale"                   "$src/prior_scale.py --config=$cfg"                        # Eq. 37 held-out sigma_p^2: always logged, used when `prior_scale = cv`
 run_step "variance"                      "$src/variance.py --config=$cfg"                           # sparse-GP predictive variance
 run_step "compute_error"                 "$src/compute_error.py --config=$cfg > error_gpr_${SLURM_JOB_NAME:-?}.txt"
 
