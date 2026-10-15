@@ -35,6 +35,7 @@ def parse_cli_args(return_args=None):
     add_argument(parser, "-b", "--gram-matrix", dest="get_gram_matrix", action='store_true', help='if True, get_matrices computes the Gram matrix; if False, the target vector')
     add_argument(parser, "--missing-only", dest="missing_only", action='store_true', help='dangerous: not recompute existing power spectra / kernels')
     add_argument(parser, "--profile", dest="profile", action='store_true', help='log a per-step wall-time breakdown of the per-molecule loop')
+    add_argument(parser, "--nmol", dest="nmol", type=int, default=None, help='how many molecules to sample: test molecules prior_scale.py calibrates sigma_p^2 on (overriding `cv_molecules`), or training molecules variational_term.py accumulates the Titsias trace T over (0 = all)')
 
     subset = parser.add_mutually_exclusive_group()
     subset.add_argument("--subset-dummy-argument", action='store_true', help=argparse.SUPPRESS)

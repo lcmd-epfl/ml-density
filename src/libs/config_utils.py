@@ -118,6 +118,8 @@ class Bool:
 
 
 FIT_REG = 'fit'
+CV_REG = 'cv'
+VTE_REG = 'vte'
 
 
 class FloatOrFit:
@@ -127,19 +129,31 @@ class FloatOrFit:
     `prior_scale` (sigma_p^2, Eq. 26). `fit` is represented as None throughout, so that any code
     reading the option as a number fails loudly instead of silently using a placeholder: the fitted
     value only exists once training has run, and is read back from the file regression.py writes.
+
+    `keywords` adds further textual alternatives, each parsed to itself. `prior_scale` uses it for
+    `cv`, which selects the held-out calibration of Sec. IIH instead of the training-set marginal
+    likelihood; like `fit` it names a procedure rather than a number, and the number it produces is
+    likewise read back from a file (p.sigma_p2_cv) once that procedure has run.
     """
     __name__ = 'FloatOrFit'
 
-    def __init__(self, name):
+    def __init__(self, name, keywords=()):
         """Initialize a FloatOrFit instance.
 
         Args:
             name (str): Option name, used in error messages.
+            keywords (tuple[str, ...]): Extra accepted keywords besides `fit`, each parsed to itself.
         """
         self.name = name
+        self.keywords = tuple(keywords)
 
     def __repr__(self):
-        return f'{self.__name__}(name="{self.name}")'
+        return f'{self.__name__}(name="{self.name}", keywords={self.keywords})'
+
+    @property
+    def accepted(self):
+        """str: The accepted textual values, for error messages."""
+        return ', '.join(f'"{word}"' for word in (FIT_REG, *self.keywords))
 
     def __call__(self, x):
         """Parse the option value.
@@ -148,17 +162,20 @@ class FloatOrFit:
             x (str): Raw input value.
 
         Returns:
-            float | None: The pinned value, or None when it is to be fitted.
+            float | str | None: The pinned value, None when it is to be fitted, or the keyword.
 
         Raises:
-            RuntimeError: The value is neither `fit` nor a positive float.
+            RuntimeError: The value is neither an accepted keyword nor a positive float.
         """
-        if str(x).strip().lower() == FIT_REG:
+        word = str(x).strip().lower()
+        if word == FIT_REG:
             return None
+        if word in self.keywords:
+            return word
         try:
             value = float(x)
         except ValueError:
-            msg = f'Wrong input for `{self.name}`: "{x}" is neither a float nor "{FIT_REG}"'
+            msg = f'Wrong input for `{self.name}`: "{x}" is neither a float nor one of {self.accepted}'
             raise RuntimeError(msg) from None
         if value <= 0.0:
             msg = f'`{self.name}` must be positive, got {value}'
@@ -169,7 +186,7 @@ class FloatOrFit:
         """Render a parsed value back into config syntax.
 
         Args:
-            x (float | None): Parsed value.
+            x (float | str | None): Parsed value.
 
         Returns:
             str: The config representation.
