@@ -11,71 +11,23 @@ of what the model really learned independently of the baseline.
 Both numerator and denominator are metric dependent (here Coulomb).
 """
 
-import os
-from functools import partial
 import numpy as np
 import pandas as pd
 import ase.io
 import metatensor
 from libs.progress import tqdm
-from qstack import reorder
 from libs.config import get_settings
 from libs.config_utils import GPR_DTC
-from libs.functions import Basis, Subset, get_dataset_paths, make_dummy_mol, remove_averages
+from libs.functions import Basis, Subset, get_dataset_paths, remove_averages
 from libs.gp_common import kmm_cholesky
 from libs.tmap import tmap2averages
 from libs.variance_lib import (compute_molecule_sigma, molecule_variance_trace, compute_coulomb_metric,
-                               density_self_repulsion, prior_scale, dtc_lambda)
+                               density_self_repulsion, prior_scale, dtc_lambda,
+                               coeff_path_formatter, load_predicted_coeffs)
 from libs.timing import StepTimer
 from libs.logger_setup import setup_logger
 
 logger = setup_logger(__name__, __file__)
-
-
-def coeff_path_formatter(args, o, p, frac):
-    """Build the path formatter for prediction.py's exported coefficient files.
-
-    Args:
-        args (argparse.Namespace): Parsed CLI arguments (only .extra is used).
-        o (types.SimpleNamespace): Options namespace.
-        p (types.SimpleNamespace): Paths namespace.
-        frac (float): Training fraction.
-
-    Returns:
-        Callable[..., str]: Formatter taking imol= and returning the coefficient file path.
-    """
-    if args.extra:
-        return partial(p.extra_predicted_coeff.format, order=o.output_coeff_order)
-    return partial(p.predicted_coeff.format, train_frac=frac, order=o.output_coeff_order)
-
-
-def load_predicted_coeffs(c_fmter, o, atoms, imol):
-    """Load one molecule's predicted density coefficients, in GPR AO order.
-
-    Args:
-        c_fmter (Callable[..., str]): Formatter from coeff_path_formatter.
-        o (types.SimpleNamespace): Options namespace.
-        atoms (np.ndarray[int]): Atomic numbers of the molecule.
-        imol (int): Dataset index of the molecule.
-
-    Returns:
-        np.ndarray: Density coefficient vector, GPR AO order.
-
-    Raises:
-        RuntimeError: If prediction.py has not exported this molecule's coefficients yet.
-    """
-    path = c_fmter(imol=imol)
-    if not os.path.exists(path):
-        msg = (f'{path} does not exist -- run prediction.py for this subset first. The '
-               'dimensionless var_relative column normalises by int (rho(r) - rho_av(r))^2 dr '
-               'of the predicted density, which is what prediction.py exports.')
-        raise RuntimeError(msg)
-    coeffs = np.loadtxt(path)
-    if o.output_coeff_order!='gpr':
-        # positions do not affect AO ordering, so a dummy mol is enough to reorder
-        mol = make_dummy_mol(atoms, basis=o.basisname, ignore=True)
-        coeffs = reorder.reorder_ao(mol, coeffs, dest='gpr', src=o.output_coeff_order)
-    return coeffs
 
 
 def main():  # noqa: D103

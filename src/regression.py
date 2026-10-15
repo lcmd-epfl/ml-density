@@ -59,9 +59,16 @@ def main():  # noqa: D103
             fitted = pitc_lib.fit_prior_scale(quad, target_vec @ x, n_ao)
         else:
             fitted = dtc_lib.fit_prior_scale(quad, target_vec @ x, n_ao, lam)
-        if o.fit_sigma_p2:
-            logger.info(f'fitted prior scale sigma_p^2 = {fitted:.6e} (from {int(n_ao)} training AO coefficients)')
+        if o.fit_sigma_p2 or o.cv_sigma_p2:
+            # Saved under `prior_scale = cv` too, though nothing downstream reads it then: it is
+            # the training-set estimate the held-out one is to be judged against, and prior_scale.py
+            # prints the two side by side.
+            logger.info(f'type-II maximum-likelihood prior scale sigma_p^2 = {fitted:.6e} '
+                        f'(main.pdf Eq. 26, from {int(n_ao)} training AO coefficients)')
             np.savetxt(p.sigma_p2.format(train_frac=frac), [fitted])
+            if o.cv_sigma_p2:
+                logger.info('`prior_scale = cv`: the variance will use the held-out calibration of '
+                            'Eq. 37 instead -- run prior_scale.py after prediction.py')
         else:
             logger.info(f'using the configured prior scale sigma_p^2 = {o.sigma_p2:.6e} '
                         f'(the type-II maximum-likelihood estimate it overrides is {fitted:.6e})')

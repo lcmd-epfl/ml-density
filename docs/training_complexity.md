@@ -130,8 +130,10 @@ $$\sigma_p^2 = \frac{1}{\lambda N_T}\Big[\Delta\tilde{\mathbf{c}}_T^\top\mathbf{
 \qquad \mathbf{y} = \mathbf{L}^{-1}\mathbf{K}_{TR}^\top\mathbf{M}_T\Delta\tilde{\mathbf{c}}_T\tag{Eq. 26}$$
 
    `prior_scale = fit` (the default) uses this; a positive float in that option pins $\sigma_p^2$
-   instead, and `regression.py` logs the estimate the pinned value overrides. Since Eq. 21 does not
-   contain $\sigma_p^2$, pinning it never changes a prediction — only the width of the error bar.
+   instead, `prior_scale = cv` replaces it by the held-out calibration of Eq. 37 (below), and
+   `regression.py` logs the Eq. 26 estimate in every case, so the number actually used can be judged
+   against it. Since Eq. 21 does not contain $\sigma_p^2$, none of these ever changes a prediction —
+   only the width of the error bar.
 
 3. the non-degenerate predictive covariance (`dtc_lib.predictive_covariance`), carrying $\lambda$
    explicitly because $\mathbf{L}$ factorizes $\mathbf{A}$:
@@ -192,6 +194,146 @@ the gain is purely in the error bar, $1.6\times10^{-6} \to 0.16$ at the fitted
 $\lambda\approx10^{-1}$. The residual factor of $\sim6$ against a perfect $1.0$ is $\mathbf{D}_i$
 proper: even at its best white-in-$\mathbf{S}$ noise level, DTC cannot represent a structured
 residual. `tests/dtc_eta_scan.py` reproduces these curves for any completed gpr_DTC tree.
+
+### Calibrating $\sigma_p^2$ (`prior_scale = cv`)
+
+Fitting $\lambda$ removes the freedom described above but does not remove the underlying problem,
+and the numbers say so: at the fitted $\lambda$ the calibration is $0.30$ on sidechains and $0.16$
+on QM7, not $1$. The cause is in Eq. 23, not in Eq. 22. The Nyström replacement of Eq. 20 deleted
+$\mathbf{K}_{TT}-\mathbf{Q}_{TT}$ from the marginal likelihood, so in that likelihood $\sigma_p^2$
+multiplies $\mathbf{Q}_{TT}$ alone — a matrix of rank at most $N_R$ against $N_T$ observations
+($7973$ against $1.39\times10^6$ on QM7/$M{=}128$). The remaining $99.4\%$ of the data directions
+have no signal channel and can only be charged to $\lambda\mathbf{M}_T^{-1}$. Multiplying Eq. 26 by
+$\lambda$ and using the normal equations makes this exact:
+
+$$\widehat{\sigma_p^2}\lambda \;=\; \widehat{\sigma_\rho^2} \;=\; \frac{1}{N_T}\Big[\lVert\Delta\tilde{\mathbf{c}}_T-\mathbf{K}_{TR}\mathbf{x}\rVert^2_{\mathbf{M}_T} + \lambda\,\mathbf{x}^\top\mathbf{K}_{RR}\mathbf{x}\Big]$$
+
+— the minimised ridge objective per training coefficient (verified numerically to $10^{-9}$), i.e. a
+residual-based *noise* estimator. $\sigma_\rho^2$ is identified; $\sigma_p^2 = \widehat{\sigma_\rho^2}/\lambda$ is not.
+
+`prior_scale = cv` estimates instead the quantity the model actually reports. For a molecule the fit
+never saw, Eq. 22 plus the observation model of Eq. 15 give
+$\mathbf{\Delta}_i = \tilde{\mathbf{c}}_i-\boldsymbol{\mu}_i \sim \mathcal{N}(0, \sigma_p^2(\mathbf{B}_i + \lambda\mathbf{M}_i^{-1}))$
+with $\mathbf{B}_i$ the bracket of Eq. 22, so
+
+$$\widehat{\sigma_p^2}^{\,\mathrm{cv}} = \frac{\sum_{i\in V}\lVert\rho_i-\mu_i\rVert^2_{\hat M}}{\sum_{i\in V}\big[\mathrm{Tr}(\mathbf{M}_i\mathbf{B}_i) + \lambda n_i\big]}\tag{Eq. 37}$$
+
+`prior_scale.py` evaluates this between `prediction.py` and `variance.py` — it needs
+$\boldsymbol{\mu}_i$, so it cannot live in `regression.py` — writes `p.sigma_p2_cv`, and
+`variance_lib.prior_scale` reads it back. Cost is one `variance.py` molecule loop over
+`cv_molecules` molecules: measured on QM7/$M{=}128$ with 8 BLAS threads, 185 s for the default 100
+molecules against 871 s for `variance.py`'s pass over all 512 test molecules.
+
+**Why the trace and not the full predictive density.** The obvious estimator is the cross-validated
+predictive log-likelihood of Rasmussen & Williams Sec. 5.4.2, whose closed form is the mean of
+$\mathbf{\Delta}_i^\top(\mathbf{B}_i+\lambda\mathbf{M}_i^{-1})^{-1}\mathbf{\Delta}_i$. It does not
+work here, and the reason is measurable rather than aesthetic. Whitening by the metric
+($\mathbf{M} = \mathbf{L}_M\mathbf{L}_M^\top$), the spectrum of
+$\mathbf{L}_M^\top(\mathbf{K}_{**}-\mathbf{Q}_{**})\mathbf{L}_M$ spans more than ten orders of
+magnitude and reaches the roundoff floor. Measured per molecule on sidechains at the fitted
+$\lambda = 1.92\times10^{-3}$, **37–66 % of each molecule's directions have less prior variance than
+the noise floor $\lambda$** ($454$–$920$ eigenvalues of $1036$–$1829$), and those directions carry
+between $0.4\%$ and $78\%$ of the whitened residual. An inverse weights each direction by the
+reciprocal of its eigenvalue, so the estimate is set by the directions in which DTC claims almost no
+prior variance, where the residual can only be charged to the noise. That puts $\sigma_\rho^2$ back
+in control and reinstates the $1/\lambda$ degeneracy. A trace weights every direction by the metric
+instead, so it is dominated by the directions where the Nyström residual is *large*, which are the
+ones the data determines. Holding the trained model fixed and scanning $\lambda$ from $10^{-6}$ to
+the fitted $1.92\times10^{-3}$ (`tests/prior_scale_identifiability.py`):
+
+| estimator | $\sigma_p^2$ | swing | $\sigma_p^2\lambda$ | swing | what is identified |
+|---|---|---|---|---|---|
+| Eq. 26 (training marginal likelihood) | $4.672\times10^{-1}\to3.645\times10^{-4}$ | $1282\times$ | $4.67\times10^{-7}\to7.00\times10^{-7}$ | $1.5\times$ | $\sigma_\rho^2$ |
+| predictive log-likelihood (R&W 5.4.2) | $2.801\times10^{-1}\to1.853\times10^{-4}$ | $1511\times$ | $2.80\times10^{-7}\to3.56\times10^{-7}$ | $1.3\times$ | $\sigma_\rho^2$ |
+| **Eq. 37 (trace)** | $1.147\times10^{-4}\to1.099\times10^{-4}$ | $\mathbf{1.04\times}$ | $1.15\times10^{-10}\to2.11\times10^{-7}$ | $1842\times$ | $\boldsymbol{\sigma_p^2}$ |
+
+Read the two swing columns together: the first two estimators hold their *product* with $\lambda$
+fixed and let $\sigma_p^2$ float, which is Eq. 17 restated; only the trace holds $\sigma_p^2$ itself.
+Beyond the fitted $\lambda$ the trace does drift — $-18\%$ by $\lambda=10^{-2}$, where
+$\lambda\,\mathrm{Tr}(\mathbf{M}\mathbf{V}^\top\mathbf{V})$ has grown to $20\%$ of the
+$\lambda$-free $\mathrm{Tr}(\mathbf{M}(\mathbf{K}_{**}-\mathbf{Q}_{**}))$ — so the identification
+holds while the Nyström residual dominates the error bar, which is the regime the model is used in.
+
+`prior_scale.py` logs all three every run, plus the mean of the per-molecule ratios (the more
+efficient estimator if those ratios are independent draws of common shape — Eq. 37 uses the ratio of
+the sums instead, which is what makes `compute_error.py`'s calibration exactly $1$ on $V$).
+
+**End-to-end on QM7** ($M=128$, 2048 training molecules, 512 test, `cv_molecules = 100`), which is
+the same claim measured on a real model rather than on a $\lambda$ scan:
+
+| run | $\lambda$ | $\sigma_p^2$ | baselined MAE | reported `pred var` | calibration |
+|---|---|---|---|---|---|
+| Eq. 26 | $10^{-6}$ pinned | $1.346\times10^{3}$ | 52.5 % | $1.01\times10^{8}$ % | $1.95\times10^{-6}$ |
+| Eq. 26 | $9.54\times10^{-2}$ fitted | $1.422\times10^{-2}$ | 52.4 % | — | $0.159$ |
+| **Eq. 37** | $10^{-6}$ pinned | $8.215\times10^{-4}$ | 52.5 % | **61.4 %** | **3.20** |
+| **Eq. 37** | $9.54\times10^{-2}$ fitted | $7.015\times10^{-4}$ | 52.4 % | **52.9 %** | **3.23** |
+
+Two things to read off. First, Eq. 26 has the model reporting an uncertainty of $10^{8}\,\%$ of the
+baselined density — not a large error bar but a meaningless one — while Eq. 37 puts it at 53–61 %,
+against an actual baselined error of 52 %. Second, and this is the identifiability claim itself:
+across five decades of $\lambda$ the Eq. 26 calibration moves by a factor $8.2\times10^{4}$ and the
+Eq. 37 calibration by a factor $1.01$. **The reported error bar has stopped depending on the choice
+of $\lambda$.** The remaining constant $3.2$ is not the estimator, and decomposes exactly:
+
+$$3.198 \;=\; \underbrace{2.944}_{\text{metric mismatch, see below}} \times \underbrace{1.086}_{\text{100 molecules instead of 512}}$$
+
+against the $3.20$ reported. Re-running Eq. 37 over all 512 test molecules gives
+$\sigma_p^2 = 8.925\times10^{-4}$ against $8.215\times10^{-4}$ for the default 100, i.e. the sample
+size costs $8.6\%$ — a bootstrap over the 512 puts the 10th–90th percentile band of the $n=100$
+estimate at $0.82$–$1.19$, so that is ordinary sampling and not a bias. Raising `cv_molecules`
+tightens it at a cost linear in the count ($n=200$ gives $0.89$–$1.12$, $n=400$ gives
+$0.95$–$1.05$); $100$ is a reasonable default, and below $\sim50$ the band widens fast.
+
+**What it does not fix.** Eq. 37 sets the mean; nothing sets the spread. `prior_scale.py` prints
+the per-molecule $\lVert\rho-\mu\rVert^2/\mathrm{Tr}(\mathbf{M\Sigma})$ at the calibrated
+$\sigma_p^2$, which has mean $1$ by construction: on QM7 it runs $0.25$–$4.6$ about that mean
+(median $0.80$), on sidechains $0.003$–$2.0$. So the *ranking* of molecules by error bar stays as
+poor as it was — the correlation column of `compute_error.py` is unchanged at $-0.06$ across all
+four QM7 runs above, $\sigma_p^2$ being a scale and the correlation scale-invariant. Eq. 37 is a
+calibration constant, not a repair of the covariance's shape.
+
+**Validation set.** Taken from the *test* set, never the training set: a training molecule's
+residual is an interpolation residual (sidechains: baselined MAE $0.118\%$ on training against
+$9.20\%$ on test) and would calibrate $\sigma_p^2$ nearly two orders of magnitude low. Keep
+`cv_molecules` well below the test-set size so the calibration `compute_error.py` reports over the
+whole test set stays a held-out number; the default $100$ of QM7's $512$ leaves $80\%$ untouched.
+
+**Unlike `regularisation = fit`, this one is not DTC-only.** Eq. 37 needs two things: a predictive
+covariance to evaluate at $\sigma_p^2 = 1$, and the ratio $\sigma_\rho^2/\sigma_p^2$ for the noise
+term. PITC has both — its $\mathbf{\Lambda}_i = \mathbf{D}_i + \eta\mathbf{M}_i^{-1}$ carries the
+same $\eta$ that Eq. 17 calls $\lambda$, hidden in the assembly rather than written in the
+covariance — so `prior_scale.py` dispatches on the model and `gp_common` holds the estimator, which
+is model-agnostic. Measured on sidechains with the whole test set as $V$, PITC's calibration goes
+from $2.39$ to exactly $1.00$, the Eq. 37 / Eq. 26 ratio coming out at $2.394$: the estimator
+recovers precisely the factor the diagnostic said was missing. Only `regularisation = fit` stays
+gpr_DTC-only, because $\eta$ sits inside PITC's assembly and scanning it would mean re-running
+`get_matrices.py` per trial value.
+
+**Both sides must use the same metric, and `prior_scale.py` now checks.** Eq. 37 calibrates
+$\mathrm{Tr}(\mathbf{M}\mathbf{B})$ with $\mathbf{M}$ built by pyscf `int2c2e`, exactly as
+`variance.py` builds it, while `compute_error.py` scores the observed error against the *stored*
+`p.metric_matrix`. On a consistent tree those are the same integral to $10^{-13}$ and the point
+never arises. When they are not, no value of $\sigma_p^2$ can make the calibration $1$ — the ratio
+has a different matrix on each side — so `prior_scale.py` compares the two on its first validation
+molecule and warns, naming an AO-ordering mismatch when the two turn out to be permutations of one
+another (equal eigenvalues, unequal off-diagonals). This is not hypothetical: it fires on
+`QM7_test`, where the input `metric/*.npy` are gpr-ordered but every config declares
+`metric_order = pyscf`. There the deviation is $0.33$ relative, worth a factor $0.64$–$3.0$ per
+molecule on $\Delta\mathbf{c}^\top\mathbf{M}\Delta\mathbf{c}$ (only ${\sim}1\%$ on the full
+$\mathbf{c}_0^\top\mathbf{M}\mathbf{c}_0$, which is why it went unnoticed and why the original
+positive-definiteness check on the unpacked metrics passed — a permuted metric is still positive
+definite). Aggregated over the 512 test molecules it is a factor $2.944$, which is the $2.944$ of
+the decomposition above. The fix is `metric_order = gpr` in the QM7 configs, and it requires
+re-running from `preprocess.py`: the projections, Gram matrix and target vector were built with the
+permuted metric too, so the model itself is affected and not only the error table.
+
+**One consequence for the calibration diagnostic.** Its denominator is now
+$\mathrm{Tr}(\mathbf{\Sigma}_{c_*}\mathbf{M}) + \sigma_\rho^2 n$: the observed error is measured
+against $\tilde{\mathbf{c}}$, which by Eq. 15 carries the observation noise on top of the latent
+$\mathbf{c}_*$ that Eq. 22 describes. `variance.py` writes that second piece as the `var_noise`
+column of the var-trace CSV. It is a fraction of a percent of the first at the $\lambda$ values in
+use, and `var_relative`/`var_absolute` — the model's own uncertainty about the density it predicts —
+are unchanged.
 
 ### Jitter
 
