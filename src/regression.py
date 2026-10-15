@@ -2,6 +2,7 @@
 """Solve the regression system and save model weights."""
 
 import gc
+import os
 import numpy as np
 import pandas as pd
 import scipy.linalg as spl
@@ -92,7 +93,8 @@ def main():  # noqa: D103
         for frac in o.fracs:
             target_vec = np.loadtxt(p.target_vec.format(train_frac=frac))
             gram_file = p.gram_mat.format(train_frac=frac)
-            reg = fit_reg(o, p, basis, ref_elements, k_MM, frac, mat, gram_file, target_vec) if o.fit_reg else o.reg
+            reg = (fit_reg(o, p, basis, ref_elements, k_MM, frac, mat, gram_file, target_vec)
+                   if o.fit_reg or o.vte_reg else o.reg)
             mat[:] = 0
             # gpr_DTC solves the same system as SA-GPR, so the two share this call unchanged --
             # including o.jit as an *absolute* diagonal addition, unlike the relative jitter the GP
@@ -133,18 +135,33 @@ def fit_reg(o, p, basis, ref_elements, k_MM, frac, mat, gram_file, target_vec):
 
     Returns:
         float: The fitted eta.
+
+    Raises:
+        RuntimeError: `regularisation = vte` was configured but src/variational_term.py has not
+            written the Titsias trace T for this training fraction yet.
     """
     quad, n_ao = np.loadtxt(p.ml_terms.format(train_frac=frac))
+    trace_term = None
+    if o.vte_reg:
+        path = p.variational_term.format(train_frac=frac)
+        if not os.path.exists(path):
+            msg = (f'{path} does not exist -- `regularisation = vte` needs the Titsias trace T. '
+                   'Run src/variational_term.py for this training fraction first.')
+            raise RuntimeError(msg)
+        trace_term = float(np.loadtxt(path))
     mat[:] = 0
     data = np.fromfile(gram_file)
     unravel_tril(mat, data, o.jit)
     del data
     gc.collect()
     k_mm_dense = np.tril(kernel_block_to_dense_self(basis, ref_elements, k_MM))
-    reg = dtc_lib.fit_regularisation(mat, k_mm_dense, target_vec, quad, n_ao)
+    bounds = dtc_lib.VTE_BOUNDS if o.vte_reg else dtc_lib.REG_BOUNDS
+    reg = dtc_lib.fit_regularisation(mat, k_mm_dense, target_vec, quad, n_ao, bounds=bounds,
+                                     trace_term=trace_term)
     del k_mm_dense
     gc.collect()
-    logger.info(f'fitted regularisation lambda = {reg:.6e} (marginal likelihood, {int(n_ao)} training AO coefficients)')
+    route = 'Titsias variational bound' if o.vte_reg else 'marginal likelihood'
+    logger.info(f'fitted regularisation lambda = {reg:.6e} ({route}, {int(n_ao)} training AO coefficients)')
     np.savetxt(p.fitted_reg.format(train_frac=frac), [reg])
     return reg
 

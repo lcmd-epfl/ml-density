@@ -146,14 +146,16 @@ def dtc_lambda(o, p, frac):
     per training fraction, so it is read back from disk rather than taken from o.reg (None then).
 
     Args:
-        o (SimpleNamespace): Configured options (reads o.fit_reg, o.reg).
+        o (SimpleNamespace): Configured options (reads o.fit_reg, o.vte_reg, o.reg).
         p (SimpleNamespace): Configured paths (reads p.fitted_reg).
         frac (float): Training fraction whose model is being evaluated.
 
     Returns:
         float: lambda, as defined by main.pdf Eq. 17.
     """
-    return load_fitted_reg(p.fitted_reg.format(train_frac=frac)) if o.fit_reg else o.reg
+    if o.fit_reg or o.vte_reg:
+        return load_fitted_reg(p.fitted_reg.format(train_frac=frac))
+    return o.reg
 
 
 def query_kernel_blocks(basis, atoms_star, mol_idx, ref_elem, l_factor, l_mm, path_kern, path_ps, timer=None):

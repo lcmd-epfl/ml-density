@@ -38,6 +38,10 @@ logger = logging.getLogger('__main__')
 
 
 REG_BOUNDS = (1e-8, 1.0)
+# The variational bound needs a wider ceiling: its T/lambda penalty pushes lambda up, and on a large
+# training set it wants values above anything the marginal likelihood ever asks for (measured on
+# QM7/M=64, the Eq. 23 route settles at 7.7e-3 while the bound runs into a 1.0 ceiling).
+VTE_BOUNDS = (1e-8, 1e4)
 REG_NGRID = 9
 REG_XATOL = 0.05  # in log10(lambda), i.e. ~12% on lambda itself
 
@@ -120,7 +124,8 @@ def _add_scaled(mat, other, alpha, chunk=1024):
         mat[i:i+chunk] += alpha * other[i:i+chunk]
 
 
-def fit_regularisation(mat, k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=REG_NGRID):
+def fit_regularisation(mat, k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=REG_NGRID,
+                       trace_term=None):
     """Choose lambda by maximizing the DTC marginal likelihood of main.pdf Eq. 23.
 
     Eq. 26 identifies only the *product* sigma_p^2 * lambda, which by Eq. 17 is sigma_rho^2, the
@@ -141,6 +146,21 @@ def fit_regularisation(mat, k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=R
     A coarse log grid is scanned first and the bracketing interval refined by a bounded Brent
     search, so a flat or multi-modal profile cannot strand the search in a local minimum.
 
+    `trace_term` switches the objective to the Titsias variational bound (VTE) instead. Where Eq. 23
+    simply deletes K_TT - Q_TT, the bound keeps it as a penalty: with the observation noise of
+    Eq. 15, Sigma_n = sigma_rho^2 M_T^-1, the standard correction -1/2 Tr(Sigma_n^-1 (K_TT - Q_TT))
+    becomes
+
+        -2F = -2 log p(c~_T | lambda, sigma_p^2) + T/lambda,    T = Tr(M_T (K_TT - Q_TT)),
+
+    because sigma_p^2 Tr(M_T(K_TT-Q_TT))/sigma_rho^2 = T/lambda by Eq. 17. Two consequences follow
+    and both matter. The correction carries **no sigma_p^2**, so profiling it out is unchanged and
+    Eq. 26 still gives the amplitude at any lambda -- VTE moves lambda and nothing else. And T is
+    **lambda-independent**, so it is computed once (src/variational_term.py) and merely added,
+    leaving the scan as cheap as before. T/lambda diverges as lambda -> 0, which is the whole point:
+    it forbids the vanishing noise that Eq. 23 is happy to accept, since with K_TT - Q_TT deleted
+    Eq. 23 sees no cost in trusting the inducing points completely.
+
     Note: main.pdf Sec. IIF prescribes lambda "by a one-dimensional scan or cross-validation of the
     predictive mean" instead. Eq. 23 is the paper's own marginal likelihood, and it is the only
     route with any grip on QM7, where the predictive mean is flat to three digits across the whole
@@ -159,6 +179,8 @@ def fit_regularisation(mat, k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=R
         n_ao (float): N_T, the total number of training AO coefficients, from p.ml_terms.
         bounds (tuple[float, float]): Search interval for lambda.
         ngrid (int): Number of coarse grid points spanning `bounds`.
+        trace_term (float | None): T = Tr(M_T (K_TT - Q_TT)) from src/variational_term.py. None
+            maximizes Eq. 23 as before; a value switches to the Titsias variational bound.
 
     Returns:
         float: The fitted lambda.
@@ -195,11 +217,16 @@ def fit_regularisation(mat, k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=R
             return np.inf
         score = (n_ao*np.log(sigma_p2) + (n_ao - nao_ref)*np.log(lam)
                  + 2.0*np.sum(np.log(np.diag(l_factor))))
-        logger.info(f'  lambda = {lam:.4e}   sigma_p^2 = {sigma_p2:.4e}   -2 log evidence = {score:.8e}')
-        return score
+        penalty = 0.0 if trace_term is None else trace_term/lam
+        logger.info(f'  lambda = {lam:.4e}   sigma_p^2 = {sigma_p2:.4e}   '
+                    f'-2 log evidence = {score:.8e}'
+                    + ('' if trace_term is None else f'   + T/lambda = {penalty:.8e}'))
+        return score + penalty
 
     grid = np.linspace(np.log10(bounds[0]), np.log10(bounds[1]), ngrid)
-    logger.info(f'fitting lambda by marginal likelihood over {bounds[0]:.0e} .. {bounds[1]:.0e} '
+    objective = 'Eq. 23 marginal likelihood' if trace_term is None else \
+                f'Titsias variational bound (T = {trace_term:.6e})'
+    logger.info(f'fitting lambda by the {objective} over {bounds[0]:.0e} .. {bounds[1]:.0e} '
                 f'({ngrid} grid points, then a bounded refinement)')
     scores = np.array([neg2_log_evidence(point) for point in grid])
     best = int(np.argmin(scores))
