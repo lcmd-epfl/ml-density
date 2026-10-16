@@ -29,11 +29,7 @@ p.var_calibration. All test molecules are used, including the cv_molecules that 
 calibrated sigma_p^2 on, exactly as compute_error.py does.
 
 The predictive mean is read from the cell's own p.predictions TensorMap, plus the per-element
-averages -- the mean compute_error.py scores -- and not from prediction.py's exported text files.
-Those are named after neither M nor lambda, so every cell sharing a derived-data tree overwrites
-them, and on QM7_test they hold whichever cell was predicted last: scoring the lambda = 1e-6 cell of
-FIX_M64_dtc against them read the lambda = 5.3 (vte) predictions and put <eps>/<V> at 1.14 instead of
-1.01.
+averages -- the mean compute_error.py scores.
 """
 
 import numpy as np

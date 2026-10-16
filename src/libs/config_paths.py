@@ -197,7 +197,10 @@ def read_config(config_path=defaults.config, *, print_help=False):
         paths.gram_mat                = f'{p['_grammatfilebase']}_M{o.M}_trainfrac{{train_frac}}.dat'
         paths.weights                 = f'{p['_weightsfilebase']}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}_jit{o.jit}.mts'
         paths.predictions             = f'{p['_predictfilebase']}_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}_jit{o.jit}.mts'
-        paths.predicted_coeff         = f'{p['_outfilebase']}_tf{{train_frac}}_{{order}}_{{imol}}.dat'
+        # A text copy of p.predictions plus the averages, so it carries the same tags: the cells that
+        # share a derived-data tree (every lambda of one M, say) would otherwise overwrite one
+        # another's exports, which prior_scale.py and variance.py read back as the predictive mean.
+        paths.predicted_coeff         = f'{p['_outfilebase']}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}_jit{o.jit}_{{order}}_{{imol}}.dat'
         # GP-only outputs (o.is_gpr)
         # ml_terms is written next to the Gram matrix / target vector, so it follows their naming
         # (no reg suffix); sigma_p2 is written next to the weights, so it follows theirs.
@@ -231,7 +234,8 @@ def read_config(config_path=defaults.config, *, print_help=False):
 
         paths.extra_kernel_nm         = f'{p['_kernelexbase']}{{}}.mts'
         paths.extra_power_spectrum    = f'{p['_powerexbase']}_{{}}.mts'
-        paths.extra_predicted_coeff   = f'{p['_outexfilebase']}_{{order}}_{{imol}}.dat'
+        # Tagged like predicted_coeff, for the same reason; always from the last training fraction.
+        paths.extra_predicted_coeff   = f'{p['_outexfilebase']}_M{o.M}_reg{o.reg_tag}_jit{o.jit}_{{order}}_{{imol}}.dat'
         return paths
 
     config = Config(set_options() | set_paths())
