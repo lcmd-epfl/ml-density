@@ -1,4 +1,6 @@
-"""Interval-based calibration of a predictive law (Kuleshov et al. 2018; Dai et al. 2024, Sec. 4.1.1).
+"""Interval- and error-based calibration of a predictive law (Dai et al. 2024, Sec. 4.1, FIGs 9-10).
+
+Interval-based (Kuleshov et al. 2018; Dai et al.'s Sec. 4.1.1 and FIG 10):
 
 Each data point i carries a predictive CDF F_i and an observed value y_i. The probability integral
 transform u_i = F_i(y_i) is uniform on [0, 1] exactly when the predictive law is right, so the
@@ -17,6 +19,15 @@ Which side of the diagonal means over-confidence depends on whether the observed
   exponential law that overestimates the error twofold. A curve crossing the diagonal with both
   sides holding a substantial share of the area is reported as MIXED instead: the law is then too
   small for some data points and too large for others, which no single verdict describes.
+
+Error-based (Levi et al. 2022; Dai et al.'s Eqs. 26-27 and FIG 9): a model is calibrated when the
+expected squared error at a given predicted variance equals it, E[(y - mu)^2 | sigma^2] = sigma^2.
+The data points are sorted by sigma^2 and split into bins, and each bin's root-mean-square error is
+plotted against its root-mean variance (RMV), the reliability diagram; ENCE is the mean of
+|RMV - RMSE|/RMV over the bins. This tests the predicted *variance* only, not the shape of the law,
+and here the direction needs no side rule: RMSE above RMV is over-confidence for a signed residual
+and for a norm alike. Bins on both sides of the diagonal, the minority holding at least MIXED_SHARE
+of the summed |log(RMSE/RMV)|, again read MIXED.
 """
 
 import warnings
@@ -27,8 +38,15 @@ from scipy import integrate, special
 OVER, UNDER, MIXED = 'Over-confident', 'Under-confident', 'Mixed'
 
 # Smallest share of the miscalibration area that the minority side of the diagonal must hold for a
-# one-sided curve to be called MIXED rather than over- or under-confident.
+# one-sided curve to be called MIXED rather than over- or under-confident (and of the summed
+# |log(RMSE/RMV)| for a reliability diagram).
 MIXED_SHARE = 0.25
+
+# Bins of the reliability diagram, as many as FIG 9's. They hold equal numbers of points rather than
+# spanning equal widths of sigma^2, the paper's "for simplicity" choice: the coefficient variances
+# span decades, so equal widths would leave all but the first bin nearly empty (FIG 9's last bin
+# already holds 3 of its 400 points).
+RELIABILITY_BINS = 10
 
 # Points of the expected-CDF grid, endpoints included (the paper's step 1).
 NGRID = 1001
@@ -82,6 +100,20 @@ class Curve(NamedTuple):
     mean_pit: float         # <u>, 1/2 when calibrated
     regime: str             # OVER, UNDER or MIXED
     one_sided: bool         # which rule decided the regime
+
+
+class Reliability(NamedTuple):
+    """One panel of the error-based reliability diagram and the numbers that summarise it."""
+    label: str              # legend entry, e.g. 'Per molecule'
+    rmv: np.ndarray         # root-mean variance of each bin, ascending
+    rmse: np.ndarray        # root-mean-square error of each bin
+    rmse_err: np.ndarray    # standard error of each RMSE, from the spread of its squared errors
+    n: int                  # number of data points
+    ence: float             # expected normalised calibration error, Dai et al.'s Eq. 27
+    null_ence: float        # the ENCE a calibrated model would show from sampling noise alone
+    over: float             # sum of log(RMSE/RMV) over the bins above the diagonal
+    under: float            # sum of log(RMV/RMSE) over the bins below it
+    regime: str             # OVER, UNDER or MIXED
 
 
 def imhof_cdf(x, weights):
@@ -259,6 +291,44 @@ def summarise(label, pit, *, one_sided):
                  regime, one_sided)
 
 
+def reliability(label, sq_error, variance, sq_error_var, nbins=RELIABILITY_BINS):
+    """Squared errors binned by predicted variance: one reliability diagram (Dai et al.'s FIG 9b).
+
+    The standard error drawn on each RMSE comes from the observed spread of its bin's squared errors
+    (RMSE = sqrt(MSE), so half the relative error of MSE). The noise floor of ENCE comes from the
+    model instead: were it calibrated, a bin's MSE - MV would be centred with variance
+    sum_i Var(e_i^2) / n_j^2, and |RMV - RMSE|/RMV ~ |MSE - MV| / (2 MV) would average sqrt(2/pi)
+    times its standard deviation. Like null_area it assumes independent data points, so for the
+    coefficient panels it is a lower bound.
+
+    Args:
+        label (str): Legend entry for the curve.
+        sq_error (np.ndarray): Observed squared errors: eps, or squared signed residuals.
+        variance (np.ndarray): Their predicted means: V, or the Gaussian marginals' variances.
+        sq_error_var (np.ndarray): Their predicted variances: 2 sum_k w_k^2 for a weighted chi^2
+            law, 2 v^2 for a squared N(0, v) residual.
+        nbins (int): Number of equal-count bins; capped at the number of data points.
+
+    Returns:
+        Reliability: The diagram and its summary numbers.
+    """
+    sq_error, variance, sq_error_var = (np.asarray(a, dtype=float).ravel()
+                                        for a in (sq_error, variance, sq_error_var))
+    bins = np.array_split(np.argsort(variance, kind='stable'), min(nbins, len(variance)))
+    mse = np.array([sq_error[b].mean() for b in bins])
+    mv = np.array([variance[b].mean() for b in bins])
+    mse_err = np.array([sq_error[b].std(ddof=1)/np.sqrt(len(b)) if len(b) > 1 else np.nan for b in bins])
+    null_sd = np.array([np.sqrt(sq_error_var[b].sum())/len(b) for b in bins])
+    rmse, rmv = np.sqrt(mse), np.sqrt(mv)
+    log_ratio = np.log(rmse/rmv)
+    over, under = float(np.clip(log_ratio, 0.0, None).sum()), float(np.clip(-log_ratio, 0.0, None).sum())
+    crossing = min(over, under) >= MIXED_SHARE*(over + under) > 0.0
+    regime = MIXED if crossing else (OVER if over > under else UNDER)
+    return Reliability(label, rmv, rmse, mse_err/(2.0*rmse), len(variance),
+                       float(np.mean(np.abs(rmv - rmse)/rmv)),
+                       float(np.mean(np.sqrt(2.0/np.pi)*null_sd/(2.0*mv))), over, under, regime)
+
+
 def draw_panel(ax, curve, *, ylabel):
     """Draw one calibration curve in the style of Dai et al.'s FIG 10.
 
@@ -287,14 +357,92 @@ def draw_panel(ax, curve, *, ylabel):
                 xytext=(0.0, 15.0), textcoords='offset points', **anchor)
 
 
+def draw_reliability_panel(ax, diagram, *, ylabel):
+    """Draw one reliability diagram in the style of Dai et al.'s FIG 9b, dressed as the FIG 10 panels.
+
+    Log-log, since the variances span decades, on a square box with equal limits so that the
+    diagonal runs at 45 degrees. The gap to the diagonal is shaded and the curve wears its regime's
+    colour, as in draw_panel; error bars are one standard error of each RMSE. As in FIG 9b there is
+    no legend -- the panel is titled instead -- because an over-confident curve fills the upper-left
+    triangle, where a legend would sit; the summary text takes the corner the curve leaves free.
+
+    Args:
+        ax (matplotlib.axes.Axes): Target axes.
+        diagram (Reliability): The diagram, from reliability.
+        ylabel (bool): Whether to label the y axis; only the leftmost panel is labelled.
+    """
+    # A lower bar reaching zero has no place on a log axis: clip it just short of the point.
+    lower = np.minimum(np.nan_to_num(diagram.rmse_err), 0.9*diagram.rmse)
+    upper = np.nan_to_num(diagram.rmse_err)
+    values = np.concatenate((diagram.rmv, diagram.rmse - lower, diagram.rmse + upper))
+    lo, hi = values.min(), values.max()
+    pad = max((hi/lo)**0.08, 1.3)
+    lo, hi = lo/pad, hi*pad
+    from matplotlib.ticker import NullFormatter  # noqa: PLC0415
+
+    ax.plot([lo, hi], [lo, hi], linestyle='--', color=IDEAL_COLOR)
+    ax.fill_between(diagram.rmv, diagram.rmv, diagram.rmse, color=IDEAL_COLOR, alpha=FILL_ALPHA, linewidth=0.0)
+    ax.errorbar(diagram.rmv, diagram.rmse, yerr=(lower, upper), color=REGIME_COLOR[diagram.regime], marker='o',
+                markersize=4.5, elinewidth=1.0, capsize=0.0)
+    ax.set(xscale='log', yscale='log', xlim=(lo, hi), ylim=(lo, hi), xlabel='RMV (a.u.)', title=diagram.label)
+    ax.set_box_aspect(1.0)
+    if np.log10(hi/lo) >= 1.0:
+        # Over a decade or more the decades carry enough labels; matplotlib's minor ones then collide.
+        ax.xaxis.set_minor_formatter(NullFormatter())
+        ax.yaxis.set_minor_formatter(NullFormatter())
+    if ylabel:
+        ax.set_ylabel('RMSE (a.u.)')
+    # The noise floor is printed beside ENCE, unlike the area's in draw_panel: with ten bins of a few
+    # dozen molecules each, a calibrated model's bins already straddle the diagonal, so the label alone
+    # can read MIXED on noise.
+    if diagram.regime == UNDER:
+        anchor = {'xy': (0.04, 0.96), 'ha': 'left', 'va': 'top'}
+        offset = -15.0
+    else:
+        anchor = {'xy': (0.96, 0.04), 'ha': 'right', 'va': 'bottom'}
+        offset = 15.0
+    anchor |= {'xycoords': 'axes fraction', 'zorder': 1.5}
+    ence = f'ENCE = {diagram.ence:.3g} (noise {diagram.null_ence:.2g})'
+    regime = {'text': diagram.regime, 'color': REGIME_TEXT_COLOR[diagram.regime], 'fontweight': 'bold'}
+    first, second = ((regime, {'text': ence, 'color': 'black'}) if diagram.regime == UNDER
+                     else ({'text': ence, 'color': 'black'}, regime))
+    ax.annotate(**first, **anchor)
+    ax.annotate(**second, xytext=(0.0, offset), textcoords='offset points', **anchor)
+
+
 def plot_calibration(curves, outputs, *, title='', description=''):
     """Draw the calibration curves side by side, FIG 10 style, and write them to disk.
+
+    Args:
+        curves (Sequence[Curve]): One curve per panel, left to right.
+        outputs (Iterable[str]): Paths to write; the format follows each extension.
+        title (str): Stored in the files' metadata, not drawn.
+        description (str): Stored in the files' metadata, not drawn.
+    """
+    _plot_panels(curves, draw_panel, outputs, title, description)
+
+
+def plot_reliability(diagrams, outputs, *, title='', description=''):
+    """Draw the reliability diagrams side by side, FIG 9b style, and write them to disk.
+
+    Args:
+        diagrams (Sequence[Reliability]): One diagram per panel, left to right.
+        outputs (Iterable[str]): Paths to write; the format follows each extension.
+        title (str): Stored in the files' metadata, not drawn.
+        description (str): Stored in the files' metadata, not drawn.
+    """
+    _plot_panels(diagrams, draw_reliability_panel, outputs, title, description)
+
+
+def _plot_panels(panels, draw, outputs, title, description):
+    """Draw one row of panels with `draw` and save it to each output.
 
     matplotlib is imported here, and through its object API rather than pyplot, so that importing
     this module costs nothing and no global figure state or interactive backend is involved.
 
     Args:
-        curves (Sequence[Curve]): One curve per panel, left to right.
+        panels (Sequence): What `draw` takes, one per panel, left to right.
+        draw (Callable): draw_panel or draw_reliability_panel.
         outputs (Iterable[str]): Paths to write; the format follows each extension.
         title (str): Stored in the files' metadata, not drawn.
         description (str): Stored in the files' metadata, not drawn.
@@ -303,10 +451,10 @@ def plot_calibration(curves, outputs, *, title='', description=''):
     from matplotlib.figure import Figure  # noqa: PLC0415
 
     with style.context('default'), rc_context(FIG10_RC):
-        fig = Figure(figsize=(3.75*len(curves), 3.9))
-        axes = fig.subplots(1, len(curves), squeeze=False)[0]
-        for i, (ax, curve) in enumerate(zip(axes, curves, strict=True)):
-            draw_panel(ax, curve, ylabel=(i == 0))
+        fig = Figure(figsize=(3.75*len(panels), 3.9))
+        axes = fig.subplots(1, len(panels), squeeze=False)[0]
+        for i, (ax, panel) in enumerate(zip(axes, panels, strict=True)):
+            draw(ax, panel, ylabel=(i == 0))
         fig.tight_layout()
         for path in outputs:
             metadata = ({'Title': title, 'Subject': description} if path.endswith('.pdf')

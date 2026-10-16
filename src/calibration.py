@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Interval-based calibration curves of the GP's predictive law for the density error.
+"""Calibration curves and reliability diagrams of the GP's predictive law for the density error.
 
-compute_error.py's calibration ratio <eps>/<V> tests the *mean* of the predicted error. This script
-tests the whole law, following Kuleshov et al. (2018) and Dai et al. (2024), Sec. 4.1.1: each data
-point's predictive CDF is evaluated at the observed value, and the fraction of those PIT values
-below p is plotted against p, in the style of that paper's FIG 10.
+compute_error.py's calibration ratio <eps>/<V> tests the *mean* of the predicted error over the
+whole test set. This script draws two figures that resolve it:
+
+  p.calibration_plot  interval-based, following Kuleshov et al. (2018) and Dai et al. (2024),
+                      Sec. 4.1.1: each data point's predictive CDF is evaluated at the observed
+                      value, and the fraction of those PIT values below p is plotted against p, in
+                      the style of that paper's FIG 10. It tests the whole law.
+  p.reliability_plot  error-based, following Levi et al. (2022) and Dai et al.'s FIG 9b: the data
+                      points are binned by predicted variance and each bin's RMSE is plotted
+                      against its root-mean variance (RMV). It tests the predicted variance
+                      point by point, which <eps>/<V> = 1 cannot: that holds whenever the bins'
+                      errors balance out.
 
 Under the model (Eqs. 15 + 22, as stated under eq:sigmapcv of main.tex) the residual against the
 fitted coefficients is Delta = c~ - mu ~ N(0, Sigma_c* + sigma_rho^2 M^-1). With
@@ -20,9 +28,15 @@ three panels are that error at three granularities:
   per raw coefficient     every Delta_k against N(0, (Sigma_c*)_kk + sigma_rho^2 (M^-1)_kk): the
                           original coefficients, whose errors are not pieces of eps.
 
-How the regime label -- over-confident, under-confident, or mixed for a per-molecule curve that
-crosses the diagonal -- is decided for one- and two-sided curves is set out in
-libs/calibration_lib.py; the numbers behind each label are logged.
+Both figures have these three panels. In the reliability diagrams a data point's squared error is
+eps_i, s_k^2 or Delta_k^2 and its predicted variance the mean of that under the law above: V_i,
+G_kk + sigma_rho^2 or (Sigma_c*)_kk + sigma_rho^2 (M^-1)_kk. So the per-molecule RMSE of a bin is the
+root-mean-square Coulomb norm of its error densities, in Ha^1/2 like the Löwdin coefficients; the
+raw coefficients keep their own units.
+
+How the regime label -- over-confident, under-confident, or mixed for a curve that crosses the
+diagonal -- is decided is set out in libs/calibration_lib.py; the numbers behind each label are
+logged.
 
 Needs variance.py to have been run for the same subset and fraction since it began writing
 p.var_calibration. All test molecules are used, including the cv_molecules that `prior_scale = cv`
@@ -32,6 +46,7 @@ The predictive mean is read from the cell's own p.predictions TensorMap, plus th
 averages -- the mean compute_error.py scores.
 """
 
+from typing import NamedTuple
 import numpy as np
 import pandas as pd
 import ase.io
@@ -42,7 +57,8 @@ from libs.config import get_settings
 from libs.functions import Subset, get_dataset_paths, make_dummy_mol
 from libs.tmap import tmap_add
 from libs.variance_lib import compute_coulomb_metric, metric_sqrt, load_calibration_marginals
-from libs.calibration_lib import imhof_cdf, gaussian_pit, summarise, null_area, plot_calibration
+from libs.calibration_lib import (RELIABILITY_BINS, imhof_cdf, gaussian_pit, summarise, null_area, reliability,
+                                  plot_calibration, plot_reliability)
 from libs.logger_setup import setup_logger
 
 logger = setup_logger(__name__, __file__)
@@ -55,6 +71,20 @@ logger = setup_logger(__name__, __file__)
 CHECK_RTOL = 1e-6
 
 PANELS = ('Per molecule', 'Per Löwdin coefficient', 'Per raw coefficient')
+
+
+class MoleculeTerms(NamedTuple):
+    """One molecule's density error at the three granularities, under its predictive law."""
+    eps: float              # Delta^T M Delta
+    eps_var: float          # its variance under the law, 2 sum_k (g_k + sigma_rho^2)^2
+    pit: float              # its PIT under the law (Imhof)
+    lowdin: np.ndarray      # s = M^1/2 Delta
+    var_lowdin: np.ndarray  # G_kk + sigma_rho^2
+    residual: np.ndarray    # Delta
+    var_raw: np.ndarray     # (Sigma_c*)_kk + sigma_rho^2 (M^-1)_kk
+    imhof_err: float        # Imhof's error estimate
+    warned: bool            # whether Imhof's integrals raised an IntegrationWarning
+    deviation: float        # the largest relative deviation among the consistency checks
 
 
 def relative_deviation(a, b):
@@ -70,8 +100,8 @@ def relative_deviation(a, b):
     return abs(a - b)/abs(b)
 
 
-def molecule_pits(o, p, prediction, averages, atoms, positions, imol, marginals, sigma_rho2, trace):
-    """One molecule's density error, its three sets of PIT values and the consistency deviations.
+def molecule_terms(o, p, prediction, averages, atoms, positions, imol, marginals, sigma_rho2, trace):
+    """One molecule's density error at the three granularities, with its law and consistency checks.
 
     Args:
         o (types.SimpleNamespace): Options namespace.
@@ -88,8 +118,7 @@ def molecule_pits(o, p, prediction, averages, atoms, positions, imol, marginals,
         trace (pd.Series): Its row of variance.py's table (var_absolute, var_noise).
 
     Returns:
-        tuple: eps; the per-molecule PIT; the Löwdin and raw-coefficient PIT arrays; Imhof's error
-        estimate and whether it warned; and the largest relative deviation among the checks.
+        MoleculeTerms: The error, its pieces and their predicted variances.
 
     Raises:
         RuntimeError: The stored marginals do not have this molecule's number of AO coefficients.
@@ -98,8 +127,7 @@ def molecule_pits(o, p, prediction, averages, atoms, positions, imol, marginals,
     # The same metric variance.py contracted Sigma_c* with -- pyscf int2c2e, not the stored file.
     metric = compute_coulomb_metric(atoms, positions, o.basisname)
     m_half, minv_diag = metric_sqrt(metric)
-    # The mean compute_error.py scores: this cell's own predictions plus the averages (see the module
-    # docstring for why not prediction.py's exported text files).
+    # The mean compute_error.py scores: this cell's own predictions plus the averages.
     tmap_add(prediction, averages)
     mean = tensormap_to_array(make_dummy_mol(atoms, basis=o.basisname, ignore=True), prediction, dest='gpr', fast=True)
     residual = np.load(p.clean_coefficients.format(imol)) - mean
@@ -112,18 +140,20 @@ def molecule_pits(o, p, prediction, averages, atoms, positions, imol, marginals,
     deviation = max(relative_deviation(spectrum.sum(), trace['var_absolute']),
                     relative_deviation(sigma_rho2*residual.size, trace['var_noise']),
                     relative_deviation(eps, float(residual @ metric @ residual)))
-    pit, imhof_err, warned = imhof_cdf(eps, spectrum + sigma_rho2)
-    return (eps, pit, gaussian_pit(lowdin, var_lowdin + sigma_rho2),
-            gaussian_pit(residual, var_coeff + sigma_rho2*minv_diag), imhof_err, warned, deviation)
+    weights = spectrum + sigma_rho2
+    pit, imhof_err, warned = imhof_cdf(eps, weights)
+    return MoleculeTerms(eps, 2.0*float(weights @ weights), pit, lowdin, var_lowdin + sigma_rho2, residual,
+                         var_coeff + sigma_rho2*minv_diag, imhof_err, warned, deviation)
 
 
-def report(subset, frac, curves, eps, predicted, imhof_errs, nwarned, deviation, outputs):
-    """Log what the figure shows, with the numbers behind each regime label.
+def report(subset, frac, curves, diagrams, eps, predicted, imhof_errs, nwarned, deviation, outputs):
+    """Log what the figures show, with the numbers behind each regime label.
 
     Args:
         subset (str): 'test' or 'training'.
         frac (float): Training fraction.
-        curves (list[calibration_lib.Curve]): The three panels.
+        curves (list[calibration_lib.Curve]): The three calibration-curve panels.
+        diagrams (list[calibration_lib.Reliability]): The three reliability panels.
         eps (np.ndarray): Per-molecule density errors.
         predicted (np.ndarray): Per-molecule V = Tr(Sigma_c* M) + sigma_rho^2 n.
         imhof_errs (np.ndarray): Imhof's per-molecule error estimates.
@@ -139,6 +169,12 @@ def report(subset, frac, curves, eps, predicted, imhof_errs, nwarned, deviation,
         logger.info(f'  {curve.label:<23s} {curve.regime:<15s}  area {curve.area:.4f} = {curve.above:.4f} '
                     f'above + {curve.below:.4f} below the diagonal   (noise floor {null_area(curve.n):.4f})   '
                     f'D = {curve.d:+.4f} ({rule})   <u> = {curve.mean_pit:.4f}')
+    logger.info(f'  reliability (RMSE against RMV over {RELIABILITY_BINS} equal-count bins of predicted variance):')
+    for diagram in diagrams:
+        logger.info(f'  {diagram.label:<23s} {diagram.regime:<15s}  ENCE {diagram.ence:.4f}   (noise floor '
+                    f'{diagram.null_ence:.4f})   RMSE/RMV {diagram.rmse[0]/diagram.rmv[0]:.3f} in the '
+                    f'lowest-variance bin, {diagram.rmse[-1]/diagram.rmv[-1]:.3f} in the highest   '
+                    f'sum |log(RMSE/RMV)| {diagram.over:.3f} above + {diagram.under:.3f} below')
     if deviation > CHECK_RTOL:
         logger.warning(f'  consistency: the files disagree by up to {deviation:.2e} relative (tolerance '
                        f'{CHECK_RTOL:.0e}). variance.py\'s table and calibration file, the predictions and the '
@@ -174,23 +210,32 @@ def main():  # noqa: D103
             msg = (f'{len(missing)} of the {len(molecules)} {subset} molecules (e.g. {missing[0]}) are missing from '
                    f'{p.var_calibration.format(subset=subset, train_frac=frac)} -- re-run variance.py')
             raise RuntimeError(msg)
-        rows = [molecule_pits(o, p, prediction, averages, atomic_numbers[imol], positions[imol], imol,
-                              marginals[imol], sigma_rho2, traces.loc[imol])
-                for imol, prediction in tqdm(zip(molecules, predictions, strict=True), total=len(molecules))]
-        eps, pit_mol, pit_lowdin, pit_raw, imhof_errs, warned, deviations = zip(*rows, strict=True)
+        terms = [molecule_terms(o, p, prediction, averages, atomic_numbers[imol], positions[imol], imol,
+                                marginals[imol], sigma_rho2, traces.loc[imol])
+                 for imol, prediction in tqdm(zip(molecules, predictions, strict=True), total=len(molecules))]
+        eps = np.array([t.eps for t in terms])
+        lowdin, var_lowdin, residual, var_raw = (np.concatenate([getattr(t, key) for t in terms])
+                                                 for key in ('lowdin', 'var_lowdin', 'residual', 'var_raw'))
         predicted = (traces.loc[molecules, 'var_absolute'] + traces.loc[molecules, 'var_noise']).to_numpy()
 
-        curves = [summarise(PANELS[0], pit_mol, one_sided=True),
-                  summarise(PANELS[1], np.concatenate(pit_lowdin), one_sided=False),
-                  summarise(PANELS[2], np.concatenate(pit_raw), one_sided=False)]
+        curves = [summarise(PANELS[0], [t.pit for t in terms], one_sided=True),
+                  summarise(PANELS[1], gaussian_pit(lowdin, var_lowdin), one_sided=False),
+                  summarise(PANELS[2], gaussian_pit(residual, var_raw), one_sided=False)]
+        # A squared N(0, v) residual has variance 2 v^2.
+        diagrams = [reliability(PANELS[0], eps, predicted, [t.eps_var for t in terms]),
+                    reliability(PANELS[1], lowdin**2, var_lowdin, 2.0*var_lowdin**2),
+                    reliability(PANELS[2], residual**2, var_raw, 2.0*var_raw**2)]
+        cell = (f'{o.regression_model}, M = {o.M}, regularisation = {o.reg_tag}, '
+                f'prior_scale = {o.sigma_p2 if o.sigma_p2 is not None else "fit"}, train_frac = {frac}, '
+                f'{subset} set ({len(molecules)} molecules); config {args.config}. ')
         outputs = [p.calibration_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
-        description = (f'{o.regression_model}, M = {o.M}, regularisation = {o.reg_tag}, '
-                       f'prior_scale = {o.sigma_p2 if o.sigma_p2 is not None else "fit"}, train_frac = {frac}, '
-                       f'{subset} set ({len(molecules)} molecules); config {args.config}. '
-                       + '; '.join(f'{c.label}: {c.regime}, area {c.area:.4f}' for c in curves))
-        plot_calibration(curves, outputs, title=f'Calibration curves, {o.regression_model}', description=description)
-        report(subset, frac, curves, np.asarray(eps), predicted, np.asarray(imhof_errs), sum(warned),
-               max(deviations), outputs)
+        plot_calibration(curves, outputs, title=f'Calibration curves, {o.regression_model}',
+                         description=cell + '; '.join(f'{c.label}: {c.regime}, area {c.area:.4f}' for c in curves))
+        rel_outputs = [p.reliability_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
+        plot_reliability(diagrams, rel_outputs, title=f'Reliability diagrams, {o.regression_model}',
+                         description=cell + '; '.join(f'{d.label}: {d.regime}, ENCE {d.ence:.4f}' for d in diagrams))
+        report(subset, frac, curves, diagrams, eps, predicted, np.array([t.imhof_err for t in terms]),
+               sum(t.warned for t in terms), max(t.deviation for t in terms), outputs + rel_outputs)
 
 
 if __name__=='__main__':

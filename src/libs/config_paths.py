@@ -225,6 +225,7 @@ def read_config(config_path=defaults.config, *, print_help=False):
         # by variance.py beside var_trace and scaled by the same sigma_p^2, hence the same tags.
         paths.var_calibration         = f'{p['_predictfilebase']}_varcalib_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{sp2_tag}.npz'
         paths.calibration_plot        = f'{p['_predictfilebase']}_calibration_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{sp2_tag}.{{ext}}'
+        paths.reliability_plot        = f'{p['_predictfilebase']}_reliability_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{sp2_tag}.{{ext}}'
         # Written by regression.py only when eta is fitted; read back by whatever needs the number
         # itself rather than just a file name (variance_lib.dtc_lambda).
         paths.fitted_reg              = f'{p['_weightsfilebase']}_fitted_reg_M{o.M}_trainfrac{{train_frac}}_{o.reg_tag}.txt'
