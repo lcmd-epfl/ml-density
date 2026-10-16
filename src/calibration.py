@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Interval-based calibration curves of the GP's predictive law for the density error.
+
+compute_error.py's calibration ratio <eps>/<V> tests the *mean* of the predicted error. This script
+tests the whole law, following Kuleshov et al. (2018) and Dai et al. (2024), Sec. 4.1.1: each data
+point's predictive CDF is evaluated at the observed value, and the fraction of those PIT values
+below p is plotted against p, in the style of that paper's FIG 10.
+
+Under the model (Eqs. 15 + 22, as stated under eq:sigmapcv of main.tex) the residual against the
+fitted coefficients is Delta = c~ - mu ~ N(0, Sigma_c* + sigma_rho^2 M^-1). With
+G = M^1/2 Sigma_c* M^1/2, its Löwdin coordinates are s = M^1/2 Delta ~ N(0, G + sigma_rho^2 I) -- the
+white noise of Eq. 12 -- and |s|^2 = Delta^T M Delta = eps, the density error of eq:abserror. The
+three panels are that error at three granularities:
+
+  per molecule            eps_i against its exact law sum_k (g_k + sigma_rho^2) chi^2_1, g_k = eig(G),
+                          whose mean Tr(Sigma_c* M) + sigma_rho^2 n is the V that compute_error.py
+                          divides by. One point per molecule, one-sided (eps >= 0).
+  per Löwdin coefficient  every s_k against N(0, G_kk + sigma_rho^2): eps split coefficient by
+                          coefficient, in the orthonormal basis closest to the atom-centred one.
+  per raw coefficient     every Delta_k against N(0, (Sigma_c*)_kk + sigma_rho^2 (M^-1)_kk): the
+                          original coefficients, whose errors are not pieces of eps.
+
+How the regime label -- over-confident, under-confident, or mixed for a per-molecule curve that
+crosses the diagonal -- is decided for one- and two-sided curves is set out in
+libs/calibration_lib.py; the numbers behind each label are logged.
+
+Needs variance.py to have been run for the same subset and fraction since it began writing
+p.var_calibration. All test molecules are used, including the cv_molecules that `prior_scale = cv`
+calibrated sigma_p^2 on, exactly as compute_error.py does.
+
+The predictive mean is read from the cell's own p.predictions TensorMap, plus the per-element
+averages -- the mean compute_error.py scores -- and not from prediction.py's exported text files.
+Those are named after neither M nor lambda, so every cell sharing a derived-data tree overwrites
+them, and on QM7_test they hold whichever cell was predicted last: scoring the lambda = 1e-6 cell of
+FIX_M64_dtc against them read the lambda = 5.3 (vte) predictions and put <eps>/<V> at 1.14 instead of
+1.01.
+"""
+
+import numpy as np
+import pandas as pd
+import ase.io
+import metatensor
+from qstack.io.metatensor import split, tensormap_to_array
+from libs.progress import tqdm
+from libs.config import get_settings
+from libs.functions import Subset, get_dataset_paths, make_dummy_mol
+from libs.tmap import tmap_add
+from libs.variance_lib import compute_coulomb_metric, metric_sqrt, load_calibration_marginals
+from libs.calibration_lib import imhof_cdf, gaussian_pit, summarise, null_area, plot_calibration
+from libs.logger_setup import setup_logger
+
+logger = setup_logger(__name__, __file__)
+
+# Relative agreement expected between two routes to the same number: the spectrum's sum against the
+# stored Tr(Sigma_c* M), sigma_rho^2 n against the stored var_noise, and |M^1/2 Delta|^2 against
+# Delta^T M Delta. M^1/2 is formed through an eigendecomposition of a metric whose condition number
+# is ~1e10, which costs about its square root in digits; anything beyond that is a stale or mixed
+# file, not roundoff.
+CHECK_RTOL = 1e-6
+
+PANELS = ('Per molecule', 'Per Löwdin coefficient', 'Per raw coefficient')
+
+
+def relative_deviation(a, b):
+    """|a - b| / |b|, the measure every consistency check below is reported in.
+
+    Args:
+        a (float): Recomputed value.
+        b (float): Reference value; nonzero.
+
+    Returns:
+        float: The relative deviation.
+    """
+    return abs(a - b)/abs(b)
+
+
+def molecule_pits(o, p, prediction, averages, atoms, positions, imol, marginals, sigma_rho2, trace):
+    """One molecule's density error, its three sets of PIT values and the consistency deviations.
+
+    Args:
+        o (types.SimpleNamespace): Options namespace.
+        p (types.SimpleNamespace): Paths namespace.
+        prediction (metatensor.TensorMap): The molecule's predicted baselined coefficients, split
+            from p.predictions; the averages are added to it in place.
+        averages (metatensor.TensorMap): Per-element average coefficients.
+        atoms (np.ndarray[int]): Atomic numbers of the molecule.
+        positions (np.ndarray): Atomic coordinates, shape (natoms, 3).
+        imol (int): Dataset index of the molecule.
+        marginals (tuple[np.ndarray, np.ndarray, np.ndarray]): Its (spectrum, var_lowdin, var_coeff),
+            from variance.py.
+        sigma_rho2 (float): sigma_rho^2 = sigma_p^2 lambda.
+        trace (pd.Series): Its row of variance.py's table (var_absolute, var_noise).
+
+    Returns:
+        tuple: eps; the per-molecule PIT; the Löwdin and raw-coefficient PIT arrays; Imhof's error
+        estimate and whether it warned; and the largest relative deviation among the checks.
+
+    Raises:
+        RuntimeError: The stored marginals do not have this molecule's number of AO coefficients.
+    """
+    spectrum, var_lowdin, var_coeff = marginals
+    # The same metric variance.py contracted Sigma_c* with -- pyscf int2c2e, not the stored file.
+    metric = compute_coulomb_metric(atoms, positions, o.basisname)
+    m_half, minv_diag = metric_sqrt(metric)
+    # The mean compute_error.py scores: this cell's own predictions plus the averages (see the module
+    # docstring for why not prediction.py's exported text files).
+    tmap_add(prediction, averages)
+    mean = tensormap_to_array(make_dummy_mol(atoms, basis=o.basisname, ignore=True), prediction, dest='gpr', fast=True)
+    residual = np.load(p.clean_coefficients.format(imol)) - mean
+    if residual.size != spectrum.size:
+        msg = (f'molecule {imol}: {residual.size} coefficients, but variance.py stored {spectrum.size} -- '
+               'the calibration file was written for a different basis or dataset')
+        raise RuntimeError(msg)
+    lowdin = m_half @ residual
+    eps = float(lowdin @ lowdin)
+    deviation = max(relative_deviation(spectrum.sum(), trace['var_absolute']),
+                    relative_deviation(sigma_rho2*residual.size, trace['var_noise']),
+                    relative_deviation(eps, float(residual @ metric @ residual)))
+    pit, imhof_err, warned = imhof_cdf(eps, spectrum + sigma_rho2)
+    return (eps, pit, gaussian_pit(lowdin, var_lowdin + sigma_rho2),
+            gaussian_pit(residual, var_coeff + sigma_rho2*minv_diag), imhof_err, warned, deviation)
+
+
+def report(subset, frac, curves, eps, predicted, imhof_errs, nwarned, deviation, outputs):
+    """Log what the figure shows, with the numbers behind each regime label.
+
+    Args:
+        subset (str): 'test' or 'training'.
+        frac (float): Training fraction.
+        curves (list[calibration_lib.Curve]): The three panels.
+        eps (np.ndarray): Per-molecule density errors.
+        predicted (np.ndarray): Per-molecule V = Tr(Sigma_c* M) + sigma_rho^2 n.
+        imhof_errs (np.ndarray): Imhof's per-molecule error estimates.
+        nwarned (int): Molecules whose Imhof integral raised an IntegrationWarning.
+        deviation (float): Largest relative deviation among the consistency checks.
+        outputs (list[str]): The files written.
+    """
+    logger.info(f'frac = {frac}, {subset} set: {curves[0].n} molecules, {curves[1].n} coefficients')
+    logger.info(f'  <eps>/<V> = {eps.mean()/predicted.mean():.4f}   (compute_error.py\'s calibration, '
+                'the mean of the per-molecule law)')
+    for curve in curves:
+        rule = 'one-sided, D = <u> - 1/2' if curve.one_sided else 'two-sided, D = <u^2> - <u> + 1/6'
+        logger.info(f'  {curve.label:<23s} {curve.regime:<15s}  area {curve.area:.4f} = {curve.above:.4f} '
+                    f'above + {curve.below:.4f} below the diagonal   (noise floor {null_area(curve.n):.4f})   '
+                    f'D = {curve.d:+.4f} ({rule})   <u> = {curve.mean_pit:.4f}')
+    if deviation > CHECK_RTOL:
+        logger.warning(f'  consistency: the files disagree by up to {deviation:.2e} relative (tolerance '
+                       f'{CHECK_RTOL:.0e}). variance.py\'s table and calibration file, the predictions and the '
+                       'metric should all describe the same run -- re-run variance.py.')
+    else:
+        logger.info(f'  consistency: sum of the spectrum = Tr(Sigma_c* M), sigma_rho^2 n = var_noise and '
+                    f'|M^1/2 Delta|^2 = Delta^T M Delta, to {deviation:.1e} relative')
+    logger.info(f'  Imhof: largest error estimate {imhof_errs.max():.1e}, {nwarned} integration warning(s)')
+    logger.info(f'  wrote {", ".join(outputs)}')
+
+
+def main():  # noqa: D103
+    args, o, p = get_settings(return_args=['training'])
+    if not o.is_gpr:
+        msg = ('calibration.py tests the predictive law that variance.py computes, so it needs '
+               'regression_model = gpr_DTC or gpr_PITC')
+        raise RuntimeError(msg)
+
+    asemols = ase.io.read(get_dataset_paths(p, extra=False).xyz, ':')
+    atomic_numbers = [mol.get_atomic_numbers() for mol in asemols]
+    positions = [mol.get_positions() for mol in asemols]
+    subsets = Subset(p.train_test_sets)
+    subset = 'training' if args.training else 'test'
+    averages = metatensor.load(p.spherical_averages)
+
+    for frac in o.fracs:
+        molecules, pred_path = subsets.get_pred_idx(args.training, p.predictions, frac)
+        predictions = split(metatensor.load(pred_path))
+        marginals, sigma_rho2 = load_calibration_marginals(p.var_calibration.format(subset=subset, train_frac=frac))
+        traces = pd.read_csv(p.var_trace.format(subset=subset, train_frac=frac)).set_index('mol_idx')
+        missing = [imol for imol in molecules if imol not in marginals]
+        if missing:
+            msg = (f'{len(missing)} of the {len(molecules)} {subset} molecules (e.g. {missing[0]}) are missing from '
+                   f'{p.var_calibration.format(subset=subset, train_frac=frac)} -- re-run variance.py')
+            raise RuntimeError(msg)
+        rows = [molecule_pits(o, p, prediction, averages, atomic_numbers[imol], positions[imol], imol,
+                              marginals[imol], sigma_rho2, traces.loc[imol])
+                for imol, prediction in tqdm(zip(molecules, predictions, strict=True), total=len(molecules))]
+        eps, pit_mol, pit_lowdin, pit_raw, imhof_errs, warned, deviations = zip(*rows, strict=True)
+        predicted = (traces.loc[molecules, 'var_absolute'] + traces.loc[molecules, 'var_noise']).to_numpy()
+
+        curves = [summarise(PANELS[0], pit_mol, one_sided=True),
+                  summarise(PANELS[1], np.concatenate(pit_lowdin), one_sided=False),
+                  summarise(PANELS[2], np.concatenate(pit_raw), one_sided=False)]
+        outputs = [p.calibration_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
+        description = (f'{o.regression_model}, M = {o.M}, regularisation = {o.reg_tag}, '
+                       f'prior_scale = {o.sigma_p2 if o.sigma_p2 is not None else "fit"}, train_frac = {frac}, '
+                       f'{subset} set ({len(molecules)} molecules); config {args.config}. '
+                       + '; '.join(f'{c.label}: {c.regime}, area {c.area:.4f}' for c in curves))
+        plot_calibration(curves, outputs, title=f'Calibration curves, {o.regression_model}', description=description)
+        report(subset, frac, curves, np.asarray(eps), predicted, np.asarray(imhof_errs), sum(warned),
+               max(deviations), outputs)
+
+
+if __name__=='__main__':
+    main()

@@ -14,6 +14,7 @@ $path/regression.py
 $path/prediction.py
 $path/variance.py
 $path/compute_error.py > error.txt
+$path/calibration.py                 # calibration curves of the predictive law, next to the variance table
 
 # $path/power_spectra.py --extra
 # $path/kernel_nm.py --extra

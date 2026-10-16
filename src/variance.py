@@ -9,6 +9,10 @@ The denominator is the *baselined* density rho - rho_av, not rho itself, to asse
 of what the model really learned independently of the baseline.
 
 Both numerator and denominator are metric dependent (here Coulomb).
+
+Beside that table it writes p.var_calibration, the rest of each molecule's predictive law -- the
+spectrum and diagonal of M^1/2 Sigma_c* M^1/2 and the diagonal of Sigma_c* -- which calibration.py
+needs to test the whole law rather than its mean.
 """
 
 import numpy as np
@@ -23,7 +27,8 @@ from libs.gp_common import kmm_cholesky
 from libs.tmap import tmap2averages
 from libs.variance_lib import (compute_molecule_sigma, molecule_variance_trace, compute_coulomb_metric,
                                density_self_repulsion, prior_scale, dtc_lambda,
-                               coeff_path_formatter, load_predicted_coeffs)
+                               coeff_path_formatter, load_predicted_coeffs,
+                               predictive_marginals, save_calibration_marginals)
 from libs.timing import StepTimer
 from libs.logger_setup import setup_logger
 
@@ -79,7 +84,7 @@ def main():  # noqa: D103
 
         c_fmter = coeff_path_formatter(args, o, p, frac)
 
-        traces = []
+        traces, marginals = [], []
         for imol in tqdm(test_configs):
             atoms = atomic_numbers[imol]
             with timer.step('metric: Coulomb integrals (pyscf int2c2e)'):
@@ -90,6 +95,11 @@ def main():  # noqa: D103
                                                  timer=timer)
             with timer.step('trace: Tr(Sigma_c* M)'):
                 var_coul = molecule_variance_trace(sigma_star, metric)
+            # The trace is the mean of the error's law; calibration.py tests the whole law, which
+            # takes the spectrum of M^1/2 Sigma_c* M^1/2 and two diagonals. Both are cheap beside
+            # Sigma_c* itself, and only computable here, where Sigma_c* exists.
+            with timer.step('calibration: M^1/2 and eig(M^1/2 Sigma_c* M^1/2)'):
+                marginals.append(predictive_marginals(sigma_star, metric))
             with timer.step('norm: load predicted coefficients'):
                 coeffs = load_predicted_coeffs(c_fmter, o, atoms, imol)
             with timer.step('norm: baselined density self-repulsion'):
@@ -107,6 +117,8 @@ def main():  # noqa: D103
 
         pd.DataFrame(traces, columns=['mol_idx', 'var_relative', 'var_absolute', 'var_noise']).to_csv(
             p.var_trace.format(subset=subset, train_frac=frac), index=False)
+        save_calibration_marginals(p.var_calibration.format(subset=subset, train_frac=frac),
+                                   test_configs, marginals, sigma_p2*noise_ratio)
 
     timer.report(f'variance.py: {nprofiled} {subset} molecule(s), '
                  f'P = nao_ref = {basis.nao_for_mol(ref_elements)}', nunits=nprofiled)

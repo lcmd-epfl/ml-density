@@ -261,6 +261,134 @@ def molecule_variance_trace(sigma_star, metric_star):
     return float(np.sum(sigma_star * metric_star.T))
 
 
+# Most negative eigenvalue of M^1/2 Sigma_c* M^1/2, relative to its largest, still taken as roundoff.
+# Sigma_c* is positive semidefinite by construction -- Eq. 22's K_** - Q_** because the jitter only
+# shrinks Q_**, and its lambda term because it is a Gram matrix -- so anything below this is a defect
+# of the covariance rather than noise.
+SPECTRUM_RTOL = 1e-8
+
+
+def metric_sqrt(metric):
+    """Symmetric (Löwdin) square root of an AO metric, and the diagonal of its inverse.
+
+    One eigendecomposition M = U diag(m) U^T gives both:
+
+        M^1/2 = U diag(sqrt(m)) U^T,     (M^-1)_kk = sum_j U_kj^2 / m_j.
+
+    M^1/2 maps coefficients onto the symmetrically orthonormalised basis -- the orthonormal set
+    closest to the original atom-centred functions, each still labelled by the function it came
+    from -- with ||rho||^2_M = c^T M c = |M^1/2 c|^2. In that basis the observation noise
+    sigma_rho^2 M^-1 of Eq. 15 becomes sigma_rho^2 I, the white noise of Eq. 12 with one independent
+    sigma_rho^2 per coefficient; diag(M^-1) is what the same noise puts on each *original*
+    coefficient instead.
+
+    Args:
+        metric (np.ndarray): Dense (n, n) symmetric AO metric.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: M^1/2, shape (n, n), and diag(M^-1), shape (n,), both in the
+        AO order of metric.
+
+    Raises:
+        numpy.linalg.LinAlgError: The metric is not numerically positive definite, so that neither its
+            inverse nor an orthonormalised basis exists.
+    """
+    m, u = np.linalg.eigh(metric)
+    if m[0] <= 0.0:
+        msg = (f'the metric is not numerically positive definite (eigenvalues {m[0]:.3e} .. {m[-1]:.3e}), '
+               'so it has neither an inverse nor an orthonormalised basis')
+        raise np.linalg.LinAlgError(msg)
+    return (u*np.sqrt(m)) @ u.T, (u*u) @ (1.0/m)
+
+
+def predictive_marginals(sigma_star, metric):
+    """The pieces of one molecule's predictive law that calibration.py needs beyond Tr(Sigma_c* M).
+
+    With G = M^1/2 Sigma_c* M^1/2, the residual c~ - mu of Eqs. 15 + 22 has Löwdin coordinates
+    M^1/2 (c~ - mu) ~ N(0, G + sigma_rho^2 I), so that
+
+        spectrum     eig(G) -- the weights of the error's law, eps = sum_k (g_k + sigma_rho^2) chi^2_1,
+                     summing to Tr(Sigma_c* M), i.e. to var_absolute;
+        var_lowdin   diag(G) -- the latent variance of each Löwdin coefficient;
+        var_coeff    diag(Sigma_c*) -- the latent variance of each original coefficient.
+
+    All three describe the latent c_*, sigma_p^2 included. The observation noise -- sigma_rho^2 per
+    Löwdin coefficient, sigma_rho^2 (M^-1)_kk per original one -- stays apart, as var_noise does from
+    var_absolute, and calibration.py adds it.
+
+    Args:
+        sigma_star (np.ndarray): Dense (n, n) predictive AO covariance, from compute_molecule_sigma.
+        metric (np.ndarray): Dense (n, n) AO metric M, in the same AO order; its square root comes
+            from metric_sqrt, whose error for a metric that is not positive definite propagates.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: spectrum (ascending), var_lowdin and var_coeff,
+        each of shape (n,) and clipped at zero, the clipping being roundoff alone (see
+        SPECTRUM_RTOL).
+    """
+    m_half, _ = metric_sqrt(metric)
+    g = m_half @ sigma_star @ m_half
+    g = 0.5*(g + g.T)
+    spectrum = np.linalg.eigvalsh(g)
+    if spectrum[0] < -SPECTRUM_RTOL*spectrum[-1]:
+        logger.warning(f'M^1/2 Sigma_c* M^1/2 has an eigenvalue {spectrum[0]:.3e} against a largest '
+                       f'{spectrum[-1]:.3e}: Sigma_c* is not positive semidefinite beyond roundoff. The '
+                       'negative part is clipped to zero, but the covariance itself is suspect.')
+    return (np.clip(spectrum, 0.0, None), np.clip(np.diag(g), 0.0, None),
+            np.clip(np.diag(sigma_star), 0.0, None))
+
+
+CALIBRATION_FIELDS = ('spectrum', 'var_lowdin', 'var_coeff')
+
+
+def save_calibration_marginals(path, mol_idx, marginals, sigma_rho2):
+    """Write one subset's predictive_marginals outputs, for calibration.py.
+
+    Molecules differ in size, so each field is stored concatenated, molecule i occupying the slice
+    offsets[i]:offsets[i+1].
+
+    Args:
+        path (str): Formatted p.var_calibration.
+        mol_idx (Sequence[int]): Dataset indices of the molecules, in the order of marginals.
+        marginals (list[tuple[np.ndarray, np.ndarray, np.ndarray]]): Per molecule, the
+            (spectrum, var_lowdin, var_coeff) returned by predictive_marginals.
+        sigma_rho2 (float): sigma_rho^2 = sigma_p^2 lambda, the observation noise per Löwdin
+            coefficient -- the same value variance.py's var_noise column multiplies by n.
+    """
+    columns = list(zip(*marginals, strict=True)) or [()]*len(CALIBRATION_FIELDS)
+    offsets = np.concatenate(([0], np.cumsum([len(spectrum) for spectrum in columns[0]], dtype=int)))
+    arrays = {name: np.concatenate(column) if column else np.empty(0)
+              for name, column in zip(CALIBRATION_FIELDS, columns, strict=True)}
+    np.savez(path, mol_idx=np.asarray(mol_idx, dtype=int), offsets=offsets, sigma_rho2=sigma_rho2, **arrays)
+
+
+def load_calibration_marginals(path):
+    """Read back what save_calibration_marginals wrote.
+
+    Args:
+        path (str): Formatted p.var_calibration.
+
+    Returns:
+        tuple[dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]], float]: For each dataset index,
+        its (spectrum, var_lowdin, var_coeff); and sigma_rho^2.
+
+    Raises:
+        RuntimeError: The file does not exist, i.e. variance.py has not been run for this subset and
+            fraction since it began writing it.
+    """
+    if not os.path.exists(path):
+        msg = (f'{path} does not exist -- re-run variance.py for this subset and fraction. It writes '
+               'this file beside the variance table, and the error law calibration.py tests cannot be '
+               'rebuilt from the trace alone.')
+        raise RuntimeError(msg)
+    with np.load(path) as data:
+        offsets = data['offsets']
+        columns = [data[name] for name in CALIBRATION_FIELDS]
+        per_mol = {int(imol): tuple(column[offsets[i]:offsets[i+1]] for column in columns)
+                   for i, imol in enumerate(data['mol_idx'])}
+        return per_mol, float(data['sigma_rho2'])
+
+
 def density_self_repulsion(coeffs, metric):
     """Self-repulsion of a fitted density:  c^T J c.
 

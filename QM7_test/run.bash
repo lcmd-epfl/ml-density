@@ -136,6 +136,7 @@ run_step "prediction"                    "$src/prediction.py --config=$cfg"     
 run_step "prior_scale"                   "$src/prior_scale.py --config=$cfg"                        # Eq. 37 held-out sigma_p^2: always logged, used when `prior_scale = cv`
 run_step "variance"                      "$src/variance.py --config=$cfg"                           # sparse-GP predictive variance
 run_step "compute_error"                 "$src/compute_error.py --config=$cfg > error_gpr_${SLURM_JOB_NAME:-?}.txt"
+run_step "calibration"                   "$src/calibration.py --config=$cfg"                        # calibration curves of the predictive law (FIG 10 style)
 
 # --- extrapolation / out-of-sample (extra/qm7_extra.xyz) ---
 run_step "power_spectra_extra" "$MPI $src/power_spectra.py --extra --config=$cfg"

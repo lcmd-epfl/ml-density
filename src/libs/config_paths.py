@@ -217,6 +217,11 @@ def read_config(config_path=defaults.config, *, print_help=False):
         # unaffected by sigma_p^2 and keep their names in every case.
         sp2_tag = '' if o.sigma_p2 is None else f'_sp2{o.sigma_p2}'
         paths.var_trace               = f'{p['_predictfilebase']}_vartrace_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{sp2_tag}.csv'
+        # The per-molecule pieces of the predictive law that calibration.py needs beyond the trace:
+        # the eigenvalues and diagonal of M^1/2 Sigma_c* M^1/2, and the diagonal of Sigma_c*. Written
+        # by variance.py beside var_trace and scaled by the same sigma_p^2, hence the same tags.
+        paths.var_calibration         = f'{p['_predictfilebase']}_varcalib_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{sp2_tag}.npz'
+        paths.calibration_plot        = f'{p['_predictfilebase']}_calibration_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{sp2_tag}.{{ext}}'
         # Written by regression.py only when eta is fitted; read back by whatever needs the number
         # itself rather than just a file name (variance_lib.dtc_lambda).
         paths.fitted_reg              = f'{p['_weightsfilebase']}_fitted_reg_M{o.M}_trainfrac{{train_frac}}_{o.reg_tag}.txt'
