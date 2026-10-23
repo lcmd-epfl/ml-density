@@ -27,6 +27,11 @@ logger = setup_logger(__name__, __file__)
 
 L_LETTERS = 'spdfghi'
 
+FIELD_TITLES = {'ref' : 'Reference density rho_ref(r)',
+                'pred': 'Predicted density rho_pred(r)',
+                'diff': 'Prediction error rho_pred(r) - rho_ref(r)',
+                'std' : 'Predictive standard deviation sigma[rho(r)]'}
+
 
 def load_coeff_tensors(mts_path, mol_indices):
     """Load a coefficient TensorMap once and select the block of each requested molecule.
@@ -224,6 +229,54 @@ def cube_path(args, mol_index, field):
     return f'{args.output}{mol_index}{tag}{args.frac_tag}_{field}.cube'
 
 
+def describe_selection(args):
+    """Render the (atom, l, n) selection of the command line, for messages and .cube titles.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments (args.atom, args.azimuthal, args.radial_channel).
+
+    Returns:
+        str: e.g. "atoms=['O', '15'], l=[0, 1]", empty when no selection flag is set.
+    """
+    return ', '.join(f'{name}={value}' for name, value in
+                     (('atoms', args.atom and list(map(atom_label, args.atom))),
+                      ('l', args.azimuthal), ('n', args.radial_channel)) if value is not None)
+
+
+def cube_comment(args, o, p, field, mol_index, xyz_index, atomic_numbers):
+    """Build the title line of a .cube file, so the file says what it holds without its path.
+
+    The format opens with two free-text lines; PySCF fills the second with its version and the
+    date, and the first with a placeholder unless given this one. It names the field and its
+    units, the molecule, any (atom, l, n) selection, the basis and -- for every field that comes
+    from the model, i.e. all but 'ref' -- the model itself.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments, carrying the args.frac and
+            args.reg_label set by main().
+        o (types.SimpleNamespace): Options namespace.
+        p (types.SimpleNamespace): Paths namespace.
+        field (str): One of 'std', 'ref', 'pred', 'diff'.
+        mol_index (int): Local index in the test/training set.
+        xyz_index (int): Row of the molecule in the xyz file.
+        atomic_numbers (np.ndarray[int]): Atomic numbers of the molecule.
+
+    Returns:
+        str: A single line, without its newline.
+    """
+    subset = 'training' if args.training else 'test'
+    parts = [f'{FIELD_TITLES[field]} [e/bohr^3]',
+             f'{make_formula(atomic_numbers)}, {subset} molecule {mol_index} '
+             f'(row {xyz_index} of {os.path.basename(p.xyzfilename)})']
+    if selection := describe_selection(args):
+        parts.append(selection)
+    model = f'basis={o.basisname}'
+    if field!='ref':
+        model = f'{o.regression_model}, {model}, M={o.M}, train_frac={args.frac}, reg={args.reg_label}'
+    parts.append(model)
+    return ' | '.join(parts)
+
+
 def select_ao_mask(basis, atomic_numbers, args):
     """Build the boolean AO mask selecting the requested atoms and (l, n) channels, in GPR AO order.
 
@@ -248,10 +301,7 @@ def select_ao_mask(basis, atomic_numbers, args):
     keep[ao_index.find(iat=iats, l=args.azimuthal, n=args.radial_channel)] = True
     if not keep.any():
         available = ', '.join(f'{chemical_symbols[q]}: nmax={basis.nmax[q].tolist()}' for q in basis.elements.tolist())
-        requested = ', '.join(f'{name}={value}' for name, value in
-                              (('atoms', args.atom and list(map(atom_label, args.atom))),
-                               ('l', args.azimuthal), ('n', args.radial_channel)) if value is not None)
-        msg = (f'No basis function of {basis.basisname} matches the requested selection ({requested}). '
+        msg = (f'No basis function of {basis.basisname} matches the requested selection ({describe_selection(args)}). '
                f'The molecule is {make_formula(atomic_numbers)} and its radial channels per angular '
                f'momentum are -- {available}')
         raise ValueError(msg)
@@ -493,6 +543,8 @@ def export_molecule(args, o, p, mol_index, xyz_index, atoms, pred_tensor, inputs
 
     cube = pyscf.tools.cubegen.Cube(mol, nx=args.grid, ny=args.grid, nz=args.grid)
     coords = cube.get_coords()
+    def title(field):
+        return cube_comment(args, o, p, field, mol_index, xyz_index, atomic_numbers)
 
     if args.std:
         sigma_star = compute_molecule_sigma(inputs.model, inputs.ref_basis, atomic_numbers, xyz_index,
@@ -506,7 +558,8 @@ def export_molecule(args, o, p, mol_index, xyz_index, atoms, pred_tensor, inputs
             raise ValueError(msg)
 
         field_values_std = evaluate_std_field(mol, coords, sigma_star, args.chunk)
-        cube.write(field_values_std.reshape(args.grid, args.grid, args.grid), cube_path(args, mol_index, 'std'))
+        cube.write(field_values_std.reshape(args.grid, args.grid, args.grid), cube_path(args, mol_index, 'std'),
+                   comment=title('std'))
 
     # Load the good coefficients for reference, predicted or both (diff).
     if args.ref or args.diff:
@@ -530,13 +583,16 @@ def export_molecule(args, o, p, mol_index, xyz_index, atoms, pred_tensor, inputs
 
     if args.ref:
         field_values_ref = mol.eval_ao('GTOval_sph', coords) @ coeffs_ref
-        cube.write(field_values_ref.reshape(args.grid, args.grid, args.grid), cube_path(args, mol_index, 'ref'))
+        cube.write(field_values_ref.reshape(args.grid, args.grid, args.grid), cube_path(args, mol_index, 'ref'),
+                   comment=title('ref'))
     if args.pred:
         field_values_pred = mol.eval_ao('GTOval_sph', coords) @ coeffs_pred
-        cube.write(field_values_pred.reshape(args.grid, args.grid, args.grid), cube_path(args, mol_index, 'pred'))
+        cube.write(field_values_pred.reshape(args.grid, args.grid, args.grid), cube_path(args, mol_index, 'pred'),
+                   comment=title('pred'))
     if args.diff:
         field_values_diff = mol.eval_ao('GTOval_sph', coords) @ (coeffs_pred - coeffs_ref)
-        cube.write(field_values_diff.reshape(args.grid, args.grid, args.grid), cube_path(args, mol_index, 'diff'))
+        cube.write(field_values_diff.reshape(args.grid, args.grid, args.grid), cube_path(args, mol_index, 'diff'),
+                   comment=title('diff'))
 
 
 def main():  # noqa: D103
@@ -554,6 +610,15 @@ def main():  # noqa: D103
     # the historical file names carry no fraction, so only a non-default one is tagged: default
     # runs keep their names, and two fractions of the same molecule never overwrite each other
     args.frac_tag = f'_tf{frac}' if frac!=o.fracs[-1] else ''
+    args.frac = frac
+    # a fitted lambda is only 'fit'/'vte' in the config and the file names: the .cube titles carry
+    # its value, falling back to the tag when the fit left no file (the title must not stop a run)
+    args.reg_label = o.reg_tag
+    if o.fit_reg or o.vte_reg:
+        try:
+            args.reg_label = f'{dtc_lambda(o, p, frac):.3g} ({o.reg_tag})'
+        except RuntimeError:
+            pass
 
     subsets = Subset(p.train_test_sets)
     configs, pred_path = subsets.get_pred_idx(args.training, p.predictions, frac)
