@@ -12,7 +12,6 @@ from libs.tmap import vector2tmap
 from libs.config import get_settings
 from libs.config_utils import GPR_DTC, GPR_PITC
 from libs.functions import Basis
-from libs.kernels_lib import kernel_block_to_dense_self
 from libs.gp_common import kmm_cholesky, robust_cholesky
 from libs import dtc_lib, pitc_lib
 from libs.logger_setup import setup_logger
@@ -93,7 +92,7 @@ def main():  # noqa: D103
         for frac in o.fracs:
             target_vec = np.loadtxt(p.target_vec.format(train_frac=frac))
             gram_file = p.gram_mat.format(train_frac=frac)
-            reg = (fit_reg(o, p, basis, ref_elements, k_MM, frac, mat, gram_file, target_vec)
+            reg = (fit_reg(o, p, basis, idx, k_MM, frac, mat, gram_file, target_vec)
                    if o.fit_reg or o.vte_reg else o.reg)
             mat[:] = 0
             # gpr_DTC solves the same system as SA-GPR, so the two share this call unchanged --
@@ -110,7 +109,7 @@ def main():  # noqa: D103
             metatensor.save(p.weights.format(train_frac=frac), weights)
 
 
-def fit_reg(o, p, basis, ref_elements, k_MM, frac, mat, gram_file, target_vec):
+def fit_reg(o, p, basis, idx, k_MM, frac, mat, gram_file, target_vec):
     """Pick eta by marginal likelihood for one training fraction, and persist it.
 
     Only reachable with `regularisation = fit`, which config_paths.py restricts to gpr_DTC.
@@ -119,14 +118,15 @@ def fit_reg(o, p, basis, ref_elements, k_MM, frac, mat, gram_file, target_vec):
     the fitted lambda,
     so the factorized system is bit-for-bit the one a fixed-eta run would produce.
 
-    Peak memory is three P x P matrices (the Gram, K_MM, and one Cholesky factor) against the two a
-    fixed-eta run needs.
+    K_MM is added block by block from its TensorMap (add_kernel, as fill_matrix does), never held
+    dense, so peak memory is the two P x P matrices a fixed-eta run needs: the system matrix and one
+    Cholesky factor.
 
     Args:
         o (SimpleNamespace): Configured options.
         p (SimpleNamespace): Configured paths.
         basis (.functions.Basis): Basis used for AO indexing.
-        ref_elements (np.ndarray[int]): Reference-environment atomic numbers.
+        idx (np.ndarray): Sparse AO start indices per reference and l.
         k_MM (metatensor.TensorMap): Reference-reference kernel.
         frac (float): Training fraction, formatted into every path.
         mat (np.ndarray): The (P, P) scratch matrix. Overwritten.
@@ -154,12 +154,9 @@ def fit_reg(o, p, basis, ref_elements, k_MM, frac, mat, gram_file, target_vec):
     unravel_tril(mat, data, o.jit)
     del data
     gc.collect()
-    k_mm_dense = np.tril(kernel_block_to_dense_self(basis, ref_elements, k_MM))
     bounds = dtc_lib.VTE_BOUNDS if o.vte_reg else dtc_lib.REG_BOUNDS
-    reg = dtc_lib.fit_regularisation(mat, k_mm_dense, target_vec, quad, n_ao, bounds=bounds,
-                                     trace_term=trace_term)
-    del k_mm_dense
-    gc.collect()
+    reg = dtc_lib.fit_regularisation(mat, lambda m, alpha: add_kernel(m, k_MM, idx, basis.nmax, alpha),
+                                     target_vec, quad, n_ao, bounds=bounds, trace_term=trace_term)
     route = 'Titsias variational bound' if o.vte_reg else 'marginal likelihood'
     logger.info(f'fitted regularisation lambda = {reg:.6e} ({route}, {int(n_ao)} training AO coefficients)')
     np.savetxt(p.fitted_reg.format(train_frac=frac), [reg])
@@ -202,12 +199,27 @@ def fill_matrix(mat, k_MM, gram_file, idx, nmax, jitter, reg):
     unravel_tril(mat, data, jitter)
     del data
     gc.collect()
+    add_kernel(mat, k_MM, idx, nmax, reg)
+
+
+def add_kernel(mat, k_MM, idx, nmax, scale):
+    """Add `scale` times the reference-reference kernel to the lower triangle of `mat`, in place.
+
+    Block by block from the TensorMap, diagonal in n: K_MM is never expanded to a dense matrix.
+
+    Args:
+        mat (np.ndarray): Updated in place.
+        k_MM (metatensor.TensorMap): Reference-reference kernel.
+        idx (np.ndarray): Sparse AO start indices per reference and l.
+        nmax (dict[int, np.ndarray]): Radial basis sizes indexed by element and l.
+        scale (float): Coefficient on the kernel.
+    """
     for (l, q), kblock in k_MM.items():
         msize = 2*l+1
         for iiref12, (iref1, iref2) in enumerate(kblock.samples):
             if iref1<iref2:
                 continue
-            dk = reg * kblock.values[iiref12,:,:,0]
+            dk = scale * kblock.values[iiref12,:,:,0]
             for n in range(nmax[q][l]):
                 i1 = idx[iref1, l] + n*msize
                 i2 = idx[iref2, l] + n*msize

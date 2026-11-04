@@ -108,23 +108,7 @@ def predictive_covariance(kself, u, v, sigma_p2, lam):
     return sigma_p2 * (kself - u.T @ u + lam * (v.T @ v))
 
 
-def _add_scaled(mat, other, alpha, chunk=1024):
-    """In-place `mat += alpha*other`, row block by row block.
-
-    `mat += alpha*other` would materialize a second full matrix, which at M=512 is 8 GB. The blocked
-    form keeps the temporary to `chunk` rows.
-
-    Args:
-        mat (np.ndarray): Updated in place.
-        other (np.ndarray): Same shape as mat.
-        alpha (float): Scaling of `other`.
-        chunk (int): Number of rows per block.
-    """
-    for i in range(0, mat.shape[0], chunk):
-        mat[i:i+chunk] += alpha * other[i:i+chunk]
-
-
-def fit_regularisation(mat, k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=REG_NGRID,
+def fit_regularisation(mat, add_k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=REG_NGRID,
                        trace_term=None):
     """Choose lambda by maximizing the DTC marginal likelihood of main.pdf Eq. 23.
 
@@ -173,7 +157,12 @@ def fit_regularisation(mat, k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=R
             already on its diagonal, i.e. A(lambda=0). **Overwritten**: on exit it holds A at the
             last lambda evaluated, which is not necessarily the one returned, so the caller must
             rebuild the system matrix at the returned lambda before factorizing it for good.
-        k_mm (np.ndarray): Dense (P, P) lower triangle of the unjittered K_RR.
+        add_k_mm (Callable[[np.ndarray, float], None]): `add_k_mm(mat, alpha)` adds alpha times
+            the unjittered K_RR to the lower triangle of `mat` in place. A callable rather than a
+            dense K_RR, which would be a third (P, P) matrix beside `mat` and the Cholesky factor:
+            at M = 2048 that is 3 x 109 GiB, at the edge of a 383 GB node, where job 1080417 spent
+            three days in kernel memory reclaim for one lambda. K_RR is block-sparse (one block per
+            element and l, diagonal in n), so regression.add_kernel adds it from its TensorMap.
         target (np.ndarray): Dense (P,) target vector K_TR^T M_T (c~_T - c_av).
         quad (float): (c~_T - c_av)^T M_T (c~_T - c_av), from p.ml_terms.
         n_ao (float): N_T, the total number of training AO coefficients, from p.ml_terms.
@@ -202,7 +191,7 @@ def fit_regularisation(mat, k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=R
             float: The score to minimize, or +inf where the model is not evaluable.
         """
         lam = 10.0**float(log10_lam)
-        _add_scaled(mat, k_mm, lam - current[0])
+        add_k_mm(mat, lam - current[0])
         current[0] = lam
         try:
             l_factor, _ = robust_cholesky(mat, 0.0)
