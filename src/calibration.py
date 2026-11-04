@@ -57,8 +57,8 @@ from libs.config import get_settings
 from libs.functions import Subset, get_dataset_paths, make_dummy_mol
 from libs.tmap import tmap_add
 from libs.variance_lib import compute_coulomb_metric, metric_sqrt, load_calibration_marginals
-from libs.calibration_lib import (RELIABILITY_BINS, imhof_cdf, gaussian_pit, summarise, null_area, reliability,
-                                  plot_calibration, plot_reliability)
+from libs.calibration_lib import (RELIABILITY_BINS, gaussian_pit, summarise, null_area, reliability,
+                                  weighted_chi2_pit, plot_calibration, plot_reliability)
 from libs.logger_setup import setup_logger
 
 logger = setup_logger(__name__, __file__)
@@ -77,7 +77,7 @@ class MoleculeTerms(NamedTuple):
     """One molecule's density error at the three granularities, under its predictive law."""
     eps: float              # Delta^T M Delta
     eps_var: float          # its variance under the law, 2 sum_k (g_k + sigma_rho^2)^2
-    pit: float              # its PIT under the law (Imhof)
+    pit: float              # its PIT under the law (Imhof; Phi(r*) in the far tails)
     lowdin: np.ndarray      # s = M^1/2 Delta
     var_lowdin: np.ndarray  # G_kk + sigma_rho^2
     residual: np.ndarray    # Delta
@@ -141,7 +141,7 @@ def molecule_terms(o, p, prediction, averages, atoms, positions, imol, marginals
                     relative_deviation(sigma_rho2*residual.size, trace['var_noise']),
                     relative_deviation(eps, float(residual @ metric @ residual)))
     weights = spectrum + sigma_rho2
-    pit, imhof_err, warned = imhof_cdf(eps, weights)
+    pit, _, _, imhof_err, warned = weighted_chi2_pit(eps, weights)
     return MoleculeTerms(eps, 2.0*float(weights @ weights), pit, lowdin, var_lowdin + sigma_rho2, residual,
                          var_coeff + sigma_rho2*minv_diag, imhof_err, warned, deviation)
 

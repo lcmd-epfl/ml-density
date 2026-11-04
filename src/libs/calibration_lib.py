@@ -33,7 +33,7 @@ of the summed |log(RMSE/RMV)|, again read MIXED.
 import warnings
 from typing import NamedTuple
 import numpy as np
-from scipy import integrate, special
+from scipy import integrate, optimize, special
 
 OVER, UNDER, MIXED = 'Over-confident', 'Under-confident', 'Mixed'
 
@@ -47,6 +47,15 @@ MIXED_SHARE = 0.25
 # span decades, so equal widths would leave all but the first bin nearly empty (FIG 9's last bin
 # already holds 3 of its 400 points).
 RELIABILITY_BINS = 10
+
+# Imhof's CDF is good to ~3e-11 absolute (IMHOF_EPSABS), so within TAIL_SWITCH of 0 or 1 its relative
+# error grows past ~0.3 % and a molecule's normal score is taken from the saddlepoint r* instead
+# (weighted_chi2_pit), which keeps its relative accuracy however far out the tail. There the two
+# agree to ~0.02 on scores of 5-6 for a QM7-like spectrum, so the switch is seamless.
+TAIL_SWITCH = 1e-8
+TAIL_SCORE = float(-special.ndtri(TAIL_SWITCH))   # 5.61
+# Relative distance to the mean within which r* is not evaluated (weighted_chi2_pit).
+NEAR_MEAN = 1e-3
 
 # Points of the expected-CDF grid, endpoints included (the paper's step 1).
 NGRID = 1001
@@ -131,7 +140,11 @@ def imhof_cdf(x, weights):
     The integral is therefore split at U = 1/w_max: [0, U] is smooth and bounded, and beyond U
     sin(c - xu/2) = sin(c) cos(xu/2) - cos(c) sin(xu/2) leaves slowly varying amplitudes under pure
     cosine and sine weights, which is QUADPACK's Fourier-integral routine (QAWF). That is exact to
-    1e-12 against chi^2_n for n = 1..50 and x from 1e-3 to 150 times the mean.
+    1e-12 against chi^2_n for n = 1..50 and x from 1e-3 to 150 times the mean. Far below that range
+    the Fourier tail stops converging and the result is wrong without a warning (u = 0.36 for
+    chi^2_1 at x = 1e-8, against 8e-5), which is why weighted_chi2_pit leaves the far tails to
+    the saddlepoint rather than trusting u to say when it has stopped resolving.
+
 
     Args:
         x (float): Where to evaluate the CDF.
@@ -193,6 +206,82 @@ def weighted_chi2_cdf(x, weights):
         float: The CDF.
     """
     return imhof_cdf(x, weights)[0]
+
+
+def saddlepoint_score(x, weights):
+    """Normal score of P(sum_k w_k z_k^2 <= x) by Barndorff-Nielsen's r*, for the far tails.
+
+    With the cumulant generating function K(t) = -1/2 sum_k log(1 - 2 w_k t) and the saddlepoint t
+    solving K'(t) = x,
+
+        r* = r + log(v/r)/r,   r = sign(t) sqrt(2 (t x - K(t))),   v = t sqrt(K''(t)),
+
+    satisfies Phi(r*) = P(Q <= x) to the relative accuracy of the Lugannani-Rice formula, and keeps
+    it however far out x is -- where the probability itself underflows, the score does not. Measured
+    against exact chi^2_n tails: within 0.03 of the score at n = 1, 0.003 at n = 5. It is singular at
+    the mean (r = v = 0), so it is meant only where imhof_cdf no longer resolves the probability.
+    The weights are normalised to unit sum, as in imhof_cdf.
+
+    Args:
+        x (float): Where to evaluate; positive.
+        weights (np.ndarray): Non-negative weights w_k; zeros are dropped.
+
+    Returns:
+        float: The normal score r*; -inf for x <= 0.
+    """
+    w = np.asarray(weights, dtype=float)
+    w = w[w > 0]
+    if x <= 0.0:
+        return -np.inf
+    total = w.sum()
+    w /= total
+    x /= total
+
+    def slope(t):
+        return np.sum(w/(1.0 - 2.0*w*t))
+
+    # K' is increasing on (-inf, 1/(2 w_max)), equal to 1 (the mean) at t = 0. Above the mean, K'
+    # passes x + 1 before the pole; below it, K'(t) < n/(2|t|) <= x once t < -n/(2x).
+    if x > 1.0:
+        lo, hi = 0.0, (1.0 - w.max()/(x + 1.0))/(2.0*w.max())
+    else:
+        lo, hi = -len(w)/(2.0*x) - 1.0, 0.0
+    t = optimize.brentq(lambda s: slope(s) - x, lo, hi, xtol=1e-15*max(1.0, abs(lo)), rtol=1e-15, maxiter=500)
+    a = 1.0 - 2.0*w*t
+    r2 = 2.0*(t*x + 0.5*np.sum(np.log(a)))   # 2 (t x - K(t)) >= 0 by convexity
+    if r2 <= 0.0:
+        return 0.0
+    r = np.sign(t)*np.sqrt(r2)
+    v = t*np.sqrt(2.0*np.sum((w/a)**2))
+    return float(r + np.log(v/r)/r)
+
+
+def weighted_chi2_pit(x, weights):
+    """PIT value and normal score of x under a weighted chi^2 law, right in both far tails.
+
+    The regime is decided by the saddlepoint, not by Imhof: far in the lower tail imhof_cdf's
+    Fourier tail stops converging and returns a confident wrong value without a warning (u = 0.21
+    for any x below ~1e-5 of the mean of a QM7-like spectrum, where the truth is below 1e-200), so
+    its u cannot be trusted to say when it has stopped resolving. Where |r*| exceeds TAIL_SCORE --
+    a probability below TAIL_SWITCH -- r* gives the score and u = Phi(r*); elsewhere Imhof gives u
+    and the score is Phi^-1(u). Within 1e-3 of the mean r* is not evaluated (it is 0/0 there, and
+    the score is far below TAIL_SCORE anyway).
+
+    Args:
+        x (float): The observed value.
+        weights (np.ndarray): The law's weights.
+
+    Returns:
+        tuple[float, float, bool, float, bool]: u; the normal score; whether the saddlepoint gave
+        them; Imhof's error estimate (0 when unused); and whether Imhof warned.
+    """
+    total = float(np.sum(weights))
+    if abs(x/total - 1.0) > NEAR_MEAN:
+        score = saddlepoint_score(x, weights)
+        if abs(score) > TAIL_SCORE:
+            return float(special.ndtr(score)), score, True, 0.0, False
+    u, err, warned = imhof_cdf(x, weights)
+    return u, float(special.ndtri(u)), False, err, warned
 
 
 def gaussian_pit(residual, variance):
