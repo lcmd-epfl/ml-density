@@ -36,7 +36,11 @@ raw coefficients keep their own units.
 
 How the regime label -- over-confident, under-confident, or mixed for a curve that crosses the
 diagonal -- is decided is set out in libs/calibration_lib.py; the numbers behind each label are
-logged.
+logged. So are, per panel, the mean, variance, L-skewness and L-kurtosis of the normal scores
+Phi^-1(u), a standard normal under a right law: they separate a wrong scale (the variance) from a
+wrong shape (tau_4, also after rescaling each molecule), which the two figures can only show mixed.
+Per molecule the scores come from the Imhof PIT (the saddlepoint r* beyond its resolution), per
+coefficient they are z = residual / sd.
 
 Needs variance.py to have been run for the same subset and fraction since it began writing
 p.var_calibration. All test molecules are used, including the cv_molecules that `prior_scale = cv`
@@ -57,8 +61,9 @@ from libs.config import get_settings
 from libs.functions import Subset, get_dataset_paths, make_dummy_mol
 from libs.tmap import tmap_add
 from libs.variance_lib import compute_coulomb_metric, metric_sqrt, load_calibration_marginals
-from libs.calibration_lib import (RELIABILITY_BINS, gaussian_pit, summarise, null_area, reliability,
-                                  weighted_chi2_pit, plot_calibration, plot_reliability)
+from libs.calibration_lib import (RELIABILITY_BINS, GAUSS_L_KURT, gaussian_pit, summarise,
+                                  null_area, reliability, weighted_chi2_pit, shape_summary, plot_calibration,
+                                  plot_reliability)
 from libs.logger_setup import setup_logger
 
 logger = setup_logger(__name__, __file__)
@@ -78,6 +83,8 @@ class MoleculeTerms(NamedTuple):
     eps: float              # Delta^T M Delta
     eps_var: float          # its variance under the law, 2 sum_k (g_k + sigma_rho^2)^2
     pit: float              # its PIT under the law (Imhof; Phi(r*) in the far tails)
+    score: float            # its normal score Phi^-1(pit), from the saddlepoint r* in the far tails
+    tail: bool              # whether the score came from the saddlepoint
     lowdin: np.ndarray      # s = M^1/2 Delta
     var_lowdin: np.ndarray  # G_kk + sigma_rho^2
     residual: np.ndarray    # Delta
@@ -141,19 +148,20 @@ def molecule_terms(o, p, prediction, averages, atoms, positions, imol, marginals
                     relative_deviation(sigma_rho2*residual.size, trace['var_noise']),
                     relative_deviation(eps, float(residual @ metric @ residual)))
     weights = spectrum + sigma_rho2
-    pit, _, _, imhof_err, warned = weighted_chi2_pit(eps, weights)
-    return MoleculeTerms(eps, 2.0*float(weights @ weights), pit, lowdin, var_lowdin + sigma_rho2, residual,
-                         var_coeff + sigma_rho2*minv_diag, imhof_err, warned, deviation)
+    pit, score, tail, imhof_err, warned = weighted_chi2_pit(eps, weights)
+    return MoleculeTerms(eps, 2.0*float(weights @ weights), pit, score, tail, lowdin, var_lowdin + sigma_rho2,
+                         residual, var_coeff + sigma_rho2*minv_diag, imhof_err, warned, deviation)
 
 
-def report(subset, frac, curves, diagrams, eps, predicted, imhof_errs, nwarned, deviation, outputs):
-    """Log what the figures show, with the numbers behind each regime label.
+def report(subset, frac, curves, diagrams, shapes, eps, predicted, imhof_errs, nwarned, deviation, outputs):
+    """Log what the figures show, with the numbers behind each regime label, and the shape statistics.
 
     Args:
         subset (str): 'test' or 'training'.
         frac (float): Training fraction.
         curves (list[calibration_lib.Curve]): The three calibration-curve panels.
         diagrams (list[calibration_lib.Reliability]): The three reliability panels.
+        shapes (list[calibration_lib.Shape]): The three panels' normal-score L-moments.
         eps (np.ndarray): Per-molecule density errors.
         predicted (np.ndarray): Per-molecule V = Tr(Sigma_c* M) + sigma_rho^2 n.
         imhof_errs (np.ndarray): Imhof's per-molecule error estimates.
@@ -175,6 +183,16 @@ def report(subset, frac, curves, diagrams, eps, predicted, imhof_errs, nwarned, 
                     f'{diagram.null_ence:.4f})   RMSE/RMV {diagram.rmse[0]/diagram.rmv[0]:.3f} in the '
                     f'lowest-variance bin, {diagram.rmse[-1]/diagram.rmv[-1]:.3f} in the highest   '
                     f'sum |log(RMSE/RMV)| {diagram.over:.3f} above + {diagram.under:.3f} below')
+    logger.info(f'  shape (normal scores Phi^-1(u), the residual over its predicted sd for a coefficient; N(0, 1) '
+                f'when the law is right: mean 0, var 1, L-skew 0, L-kurt {GAUSS_L_KURT:.4f}; 95 % intervals over '
+                'molecules):')
+    for s in shapes:
+        within = ('' if np.isnan(s.l_kurt_within) else
+                  f'   within molecules {s.l_kurt_within:.3f} [{s.l_kurt_within_ci[0]:.3f}, {s.l_kurt_within_ci[1]:.3f}]')
+        clipped = f'   ({s.ntail} beyond Imhof\'s resolution, scored by the saddlepoint r*)' if s.ntail else ''
+        logger.info(f'  {s.label:<23s} mean {s.mean:+.3f}  var {s.var:7.3f}  L-skew {s.l_skew:+.3f} '
+                    f'[{s.l_skew_ci[0]:+.3f}, {s.l_skew_ci[1]:+.3f}]  L-kurt {s.l_kurt:.3f} '
+                    f'[{s.l_kurt_ci[0]:.3f}, {s.l_kurt_ci[1]:.3f}]{within}{clipped}')
     if deviation > CHECK_RTOL:
         logger.warning(f'  consistency: the files disagree by up to {deviation:.2e} relative (tolerance '
                        f'{CHECK_RTOL:.0e}). variance.py\'s table and calibration file, the predictions and the '
@@ -234,7 +252,13 @@ def main():  # noqa: D103
         rel_outputs = [p.reliability_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
         plot_reliability(diagrams, rel_outputs, title=f'Reliability diagrams, {o.regression_model}',
                          description=cell + '; '.join(f'{d.label}: {d.regime}, ENCE {d.ence:.4f}' for d in diagrams))
-        report(subset, frac, curves, diagrams, eps, predicted, np.array([t.imhof_err for t in terms]),
+        # A coefficient's normal score is its residual over the predicted sd exactly (u = Phi(z)), so z
+        # is used as it is rather than round-tripped through the PIT and its clipping.
+        mol_scores = np.array([t.score for t in terms])
+        shapes = [shape_summary(PANELS[0], mol_scores[:, None], ntail=sum(t.tail for t in terms)),
+                  shape_summary(PANELS[1], [t.lowdin/np.sqrt(t.var_lowdin) for t in terms]),
+                  shape_summary(PANELS[2], [t.residual/np.sqrt(t.var_raw) for t in terms])]
+        report(subset, frac, curves, diagrams, shapes, eps, predicted, np.array([t.imhof_err for t in terms]),
                sum(t.warned for t in terms), max(t.deviation for t in terms), outputs + rel_outputs)
 
 

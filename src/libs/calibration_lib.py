@@ -28,6 +28,25 @@ plotted against its root-mean variance (RMV), the reliability diagram; ENCE is t
 and here the direction needs no side rule: RMSE above RMV is over-confidence for a signed residual
 and for a norm alike. Bins on both sides of the diagonal, the minority holding at least MIXED_SHARE
 of the summed |log(RMSE/RMV)|, again read MIXED.
+
+Shape (L-moments; Hosking 1990): the normal score Phi^-1(u) of every PIT value is a standard normal
+when the predictive law is right, whatever that law is -- for a Gaussian marginal it is simply the
+residual over its predicted standard deviation; for a molecule's weighted chi^2 law it is taken from
+the saddlepoint r* wherever the error lies beyond Imhof's resolution, so no score is ever clipped --
+a law far too narrow shows as scores of tens, not as a pile at a cap. Its mean, variance, L-skewness
+tau_3 and L-kurtosis tau_4 (0, 1, 0 and 0.1226 for a standard normal) say how the law is wrong: the
+mean and variance measure its location and scale, tau_3 and tau_4 its shape. L-moments are linear in
+the order
+statistics, so unlike the ordinary skewness and kurtosis they are bounded and not dominated by the
+few largest errors. Under the model every score is N(0, 1) marginally, so the pooled values are
+those of a standard normal whatever the correlations; these only widen the intervals, which is why
+the bootstrap resamples molecules. Pooling data points whose predicted variances are off by
+different factors inflates tau_4 by itself (a scale mixture of Gaussians is heavy-tailed), so tau_4
+is also reported after rescaling each molecule's scores to unit mean square. That within-molecule
+value is one-sided evidence: the correlations of a molecule's coefficients under the model pull it
+*below* 0.1226 (simulated: 0.08 when three directions carry 96 % of the variance, 0.12 when the
+white noise carries 85 %), so a value above 0.1226 is heavier tails than the model can produce,
+while one below it says nothing.
 """
 
 import warnings
@@ -48,6 +67,8 @@ MIXED_SHARE = 0.25
 # already holds 3 of its 400 points).
 RELIABILITY_BINS = 10
 
+# L-kurtosis of a normal law, 30 arctan(sqrt 2)/pi - 9 (Hosking 1990); its L-skewness is 0.
+GAUSS_L_KURT = 30.0*np.arctan(np.sqrt(2.0))/np.pi - 9.0
 # Imhof's CDF is good to ~3e-11 absolute (IMHOF_EPSABS), so within TAIL_SWITCH of 0 or 1 its relative
 # error grows past ~0.3 % and a molecule's normal score is taken from the saddlepoint r* instead
 # (weighted_chi2_pit), which keeps its relative accuracy however far out the tail. There the two
@@ -56,6 +77,11 @@ TAIL_SWITCH = 1e-8
 TAIL_SCORE = float(-special.ndtri(TAIL_SWITCH))   # 5.61
 # Relative distance to the mean within which r* is not evaluated (weighted_chi2_pit).
 NEAR_MEAN = 1e-3
+# Generic PIT values are clipped this far from 0 and 1 by normal_scores, which has no tail formula.
+PIT_CLIP = 1e-10
+# Bootstrap replicates, resampling molecules, behind the 95 % intervals of the shape statistics. The
+# coefficients of one molecule are correlated, so molecules, not coefficients, are the unit.
+SHAPE_BOOTSTRAP = 200
 
 # Points of the expected-CDF grid, endpoints included (the paper's step 1).
 NGRID = 1001
@@ -125,6 +151,21 @@ class Reliability(NamedTuple):
     regime: str             # OVER, UNDER or MIXED
 
 
+class Shape(NamedTuple):
+    """Location, scale and shape of one panel's normal scores, with bootstrap 95 % intervals."""
+    label: str              # e.g. 'Per molecule'
+    n: int                  # number of scores
+    mean: float             # 0 when calibrated
+    var: float              # 1 when calibrated
+    l_skew: float           # tau_3, 0 when calibrated
+    l_skew_ci: tuple        # its 95 % interval over molecules
+    l_kurt: float           # tau_4, GAUSS_L_KURT when calibrated
+    l_kurt_ci: tuple
+    l_kurt_within: float    # tau_4 after rescaling each molecule to unit mean square (nan for one score each)
+    l_kurt_within_ci: tuple
+    ntail: int              # scores taken from the saddlepoint tail (weighted_chi2_pit)
+
+
 def imhof_cdf(x, weights):
     """P(sum_k w_k z_k^2 <= x) for independent standard normal z_k and w_k >= 0 (Imhof 1961).
 
@@ -144,7 +185,6 @@ def imhof_cdf(x, weights):
     the Fourier tail stops converging and the result is wrong without a warning (u = 0.36 for
     chi^2_1 at x = 1e-8, against 8e-5), which is why weighted_chi2_pit leaves the far tails to
     the saddlepoint rather than trusting u to say when it has stopped resolving.
-
 
     Args:
         x (float): Where to evaluate the CDF.
@@ -416,6 +456,84 @@ def reliability(label, sq_error, variance, sq_error_var, nbins=RELIABILITY_BINS)
     return Reliability(label, rmv, rmse, mse_err/(2.0*rmse), len(variance),
                        float(np.mean(np.abs(rmv - rmse)/rmv)),
                        float(np.mean(np.sqrt(2.0/np.pi)*null_sd/(2.0*mv))), over, under, regime)
+
+
+def l_moment_ratios(x):
+    """Sample L-skewness and L-kurtosis, from the unbiased probability-weighted moments (Hosking 1990).
+
+    Args:
+        x (np.ndarray): The sample; at least four values.
+
+    Returns:
+        tuple[float, float]: tau_3 = l_3/l_2 and tau_4 = l_4/l_2.
+    """
+    x = np.sort(np.asarray(x, dtype=float).ravel())
+    n = len(x)
+    i = np.arange(n, dtype=float)
+    b0 = x.mean()
+    b1 = np.dot(i, x)/(n*(n - 1))
+    b2 = np.dot(i*(i - 1), x)/(n*(n - 1)*(n - 2))
+    b3 = np.dot(i*(i - 1)*(i - 2), x)/(n*(n - 1)*(n - 2)*(n - 3))
+    l2 = 2*b1 - b0
+    return float((6*b2 - 6*b1 + b0)/l2), float((20*b3 - 30*b2 + 12*b1 - b0)/l2)
+
+
+def normal_scores(pit):
+    """Phi^-1(u) of PIT values, clipped at PIT_CLIP from 0 and 1.
+
+    Args:
+        pit (np.ndarray): PIT values.
+
+    Returns:
+        tuple[np.ndarray, int]: The scores and how many values were clipped.
+    """
+    pit = np.asarray(pit, dtype=float)
+    clipped = int(np.count_nonzero((pit < PIT_CLIP) | (pit > 1.0 - PIT_CLIP)))
+    return special.ndtri(np.clip(pit, PIT_CLIP, 1.0 - PIT_CLIP)), clipped
+
+
+def _ci(values):
+    """Central 95 % interval of bootstrap replicates.
+
+    Args:
+        values (np.ndarray): The replicates.
+
+    Returns:
+        tuple[float, float]: The 2.5 and 97.5 percentiles.
+    """
+    return tuple(float(v) for v in np.percentile(values, [2.5, 97.5]))
+
+
+def shape_summary(label, groups, *, ntail=0, nboot=SHAPE_BOOTSTRAP, seed=0):
+    """Location, scale and L-moment shape of normal scores grouped by molecule (see the module docstring).
+
+    Args:
+        label (str): Panel name.
+        groups (Sequence[np.ndarray]): One array of normal scores per molecule.
+        ntail (int): Scores taken from the saddlepoint tail, passed through for the record.
+        nboot (int): Bootstrap replicates over molecules for the intervals.
+        seed (int): Seed of the bootstrap.
+
+    Returns:
+        Shape: The summary.
+    """
+    groups = [np.asarray(g, dtype=float).ravel() for g in groups]
+    within = [g/np.sqrt(np.mean(g*g)) for g in groups if len(g) > 1 and np.any(g)]
+    z = np.concatenate(groups)
+    tau3, tau4 = l_moment_ratios(z)
+    tau4_within = l_moment_ratios(np.concatenate(within))[1] if within else np.nan
+    rng = np.random.default_rng(seed)
+    reps, reps_within = [], []
+    for _ in range(nboot):
+        pick = rng.integers(len(groups), size=len(groups))
+        reps.append(l_moment_ratios(np.concatenate([groups[k] for k in pick])))
+        if within:
+            pick_w = rng.integers(len(within), size=len(within))
+            reps_within.append(l_moment_ratios(np.concatenate([within[k] for k in pick_w]))[1])
+    reps = np.array(reps)
+    nan_ci = (np.nan, np.nan)
+    return Shape(label, len(z), float(z.mean()), float(np.mean(z*z) - z.mean()**2), tau3, _ci(reps[:, 0]),
+                 tau4, _ci(reps[:, 1]), float(tau4_within), _ci(reps_within) if within else nan_ci, ntail)
 
 
 def draw_panel(ax, curve, *, ylabel):
