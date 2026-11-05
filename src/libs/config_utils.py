@@ -240,6 +240,13 @@ GPR_DTC = 'gpr_DTC'
 GPR_PITC = 'gpr_PITC'
 GPR_MODELS = (GPR_DTC, GPR_PITC)
 
+# `prior_variance`: one prior variance for every coefficient (main.pdf), one per (element, l), or one
+# per (element, l, radial function) -- Article/prior_per_channel.pdf.
+PRIOR_GLOBAL = 'global'
+PRIOR_PER_ZL = 'per_zl'
+PRIOR_PER_ZLN = 'per_zln'
+PRIOR_VARIANCES = (PRIOR_GLOBAL, PRIOR_PER_ZL, PRIOR_PER_ZLN)
+
 
 class RegressionModel(Choice):
     """Parser selecting the regression model: `sagpr | gpr_DTC | gpr_PITC`.

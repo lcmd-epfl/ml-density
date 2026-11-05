@@ -72,6 +72,30 @@ def load_predicted_coeffs(c_fmter, o, atoms, imol):
     return coeffs
 
 
+def validation_molecules(subsets, nmol):
+    """Pick the test molecules sigma_p^2 is calibrated on.
+
+    Taken from the front of the stored test list rather than from the sorted one: training_selection
+    writes it in shuffled order, so a prefix is a random sample of the test set and the same prefix
+    is reproduced by every run of every fraction.
+
+    Args:
+        subsets (.functions.Subset): Train/test split.
+        nmol (int): How many molecules to take; 0 or more than the test set means all of them.
+
+    Returns:
+        np.ndarray[int]: Dataset indices of the validation molecules.
+    """
+    test = subsets.test
+    if nmol <= 0 or nmol >= len(test):
+        if nmol > len(test):
+            logger.warning(f'cv_molecules = {nmol} exceeds the {len(test)} test molecules available; '
+                           'calibrating on all of them. The calibration compute_error.py then '
+                           'reports is in-sample and is 1 by construction.')
+        return test
+    return test[:nmol]
+
+
 def load_prior_scale(path, *, source):
     """Load a prior variance sigma_p^2 that an earlier stage determined.
 
@@ -183,18 +207,8 @@ def query_kernel_blocks(basis, atoms_star, mol_idx, ref_elem, l_factor, l_mm, pa
         (nao_ref, nao_star).
     """
     timer = timer if timer is not None else StepTimer(enabled=False)
-
-    with timer.step('sigma: load K_*M tensormap'):
-        k_tmap = metatensor.load(path_kern.format(mol_idx))
-    with timer.step('sigma: densify K_*M'):
-        kmat_star = kernel_block_to_dense_rect(basis, atoms_star, ref_elem, k_tmap)
-
-    lmax_star = {q: basis.lmax[q] for q in np.unique(atoms_star)}
-    idx_star = [(q, mol_idx, iat) for iat, q in enumerate(atoms_star)]
-    with timer.step('sigma: read own power spectrum (merge_ref_ps)'):
-        power_star = merge_ref_ps(lmax_star, idx_star, path_ps)
-    with timer.step('sigma: self-kernel K_** + densify'):
-        kself_star = kernel_block_to_dense_self(basis, atoms_star, kernel_mm(lmax_star, power_star))
+    kmat_star = query_kernel_rect(basis, atoms_star, mol_idx, ref_elem, path_kern, timer)
+    kself_star = query_self_kernel(basis, atoms_star, mol_idx, path_ps, timer)
 
     with timer.step('sigma: triangular solve vs L_MM (Nystrom Q_**)'):
         u = spl.solve_triangular(l_mm, kmat_star.T, lower=True)      # U^T U = Q_**
@@ -203,13 +217,57 @@ def query_kernel_blocks(basis, atoms_star, mol_idx, ref_elem, l_factor, l_mm, pa
     return kself_star, u, v
 
 
+def query_kernel_rect(basis, atoms_star, mol_idx, ref_elem, path_kern, timer=None):
+    """Load a query molecule's kernel against the reference environments, K_*R, dense.
+
+    Args:
+        basis (.functions.Basis): Basis used for AO indexing.
+        atoms_star (np.ndarray[int]): Atomic numbers of the query molecule.
+        mol_idx (int): Dataset index of the query molecule.
+        ref_elem (np.ndarray[int]): Reference-environment atomic numbers.
+        path_kern (str): Template path to K_{query,R} kernel files.
+        timer (.timing.StepTimer | None): Optional profiler; None disables the instrumentation.
+
+    Returns:
+        np.ndarray: K_*R, shape (nao_star, nao_ref).
+    """
+    timer = timer if timer is not None else StepTimer(enabled=False)
+    with timer.step('sigma: load K_*M tensormap'):
+        k_tmap = metatensor.load(path_kern.format(mol_idx))
+    with timer.step('sigma: densify K_*M'):
+        return kernel_block_to_dense_rect(basis, atoms_star, ref_elem, k_tmap)
+
+
+def query_self_kernel(basis, atoms_star, mol_idx, path_ps, timer=None):
+    """Build a query molecule's exact self-kernel K_** from its own power spectrum, dense.
+
+    Args:
+        basis (.functions.Basis): Basis used for AO indexing.
+        atoms_star (np.ndarray[int]): Atomic numbers of the query molecule.
+        mol_idx (int): Dataset index of the query molecule.
+        path_ps (str): Template path to the query molecule's own power spectrum.
+        timer (.timing.StepTimer | None): Optional profiler; None disables the instrumentation.
+
+    Returns:
+        np.ndarray: K_**, shape (nao_star, nao_star).
+    """
+    timer = timer if timer is not None else StepTimer(enabled=False)
+    lmax_star = {q: basis.lmax[q] for q in np.unique(atoms_star)}
+    idx_star = [(q, mol_idx, iat) for iat, q in enumerate(atoms_star)]
+    with timer.step('sigma: read own power spectrum (merge_ref_ps)'):
+        power_star = merge_ref_ps(lmax_star, idx_star, path_ps)
+    with timer.step('sigma: self-kernel K_** + densify'):
+        return kernel_block_to_dense_self(basis, atoms_star, kernel_mm(lmax_star, power_star))
+
+
 def compute_molecule_sigma(model, basis, atoms_star, mol_idx, ref_elem, l_factor, l_mm, path_kern,
-                           path_ps, sigma_p2, lam=None, timer=None):
+                           path_ps, sigma_p2, lam=None, timer=None, channel_prior=None):
     """Reconstruct one query molecule's dense predictive AO covariance, by the model's own equation.
 
     Builds the shared kernel blocks and hands them to gpr_DTC's main.pdf Eq. 22 or to gpr_PITC's
-    counterpart. sigma_p^2 is applied here, once, rather than in each caller, so that the scalar
-    trace computed by variance.py and the spatial std field computed by extract_cube.py --std stay
+    counterpart -- or, under a per-channel prior, to Eq. 8 of Article/prior_per_channel.pdf. The
+    hyperparameters are applied here, once, rather than in each caller, so that the scalar trace
+    computed by variance.py and the spatial std field computed by extract_cube.py --std stay
     consistently calibrated.
 
     Args:
@@ -222,9 +280,12 @@ def compute_molecule_sigma(model, basis, atoms_star, mol_idx, ref_elem, l_factor
         l_mm (np.ndarray): Lower Cholesky factor of the jittered K_RR.
         path_kern (str): Template path to K_{query,R} kernel files.
         path_ps (str): Template path to the query molecule's own power spectrum.
-        sigma_p2 (float): The prior variance, from prior_scale().
-        lam (float | None): lambda, from dtc_lambda(). Required for gpr_DTC, unused by gpr_PITC.
+        sigma_p2 (float | None): The prior variance, from prior_scale(); None under a per-channel prior.
+        lam (float | None): lambda, from dtc_lambda(). Required for gpr_DTC with the global prior,
+            unused by gpr_PITC and by a per-channel prior.
         timer (.timing.StepTimer | None): Optional profiler; None disables the instrumentation.
+        channel_prior (.channel_prior.ChannelPrior | None): The per-channel s_c and sigma_rho^2, from
+            channel_prior.load_channel_prior; None for the global prior.
 
     Returns:
         np.ndarray: Dense (nao_star, nao_star) predictive covariance matrix, GPR AO order.
@@ -236,6 +297,10 @@ def compute_molecule_sigma(model, basis, atoms_star, mol_idx, ref_elem, l_factor
     kself_star, u, v = query_kernel_blocks(basis, atoms_star, mol_idx, ref_elem, l_factor, l_mm,
                                            path_kern, path_ps, timer)
     with timer.step('sigma: assemble U^T U / V^T V'):
+        if channel_prior is not None:
+            return dtc_lib.predictive_covariance_channels(kself_star, u, v,
+                                                          channel_prior.ao_variances(basis, atoms_star),
+                                                          channel_prior.sigma_rho2)
         if model != GPR_DTC:
             return pitc_lib.predictive_covariance(kself_star, u, v, sigma_p2)
         if lam is None:

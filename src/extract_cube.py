@@ -22,6 +22,7 @@ from libs.tmap import tmap_add
 from libs.logger_setup import setup_logger
 from libs.gp_common import kmm_cholesky
 from libs.variance_lib import compute_molecule_sigma, prior_scale, dtc_lambda
+from libs.channel_prior import load_channel_prior
 
 logger = setup_logger(__name__, __file__)
 
@@ -549,7 +550,8 @@ def export_molecule(args, o, p, mol_index, xyz_index, atoms, pred_tensor, inputs
     if args.std:
         sigma_star = compute_molecule_sigma(inputs.model, inputs.ref_basis, atomic_numbers, xyz_index,
                                             inputs.ref_elements, inputs.l_factor, inputs.l_mm,
-                                            p.kernel_nm, p.power_spectrum, inputs.sigma_p2, inputs.lam)
+                                            p.kernel_nm, p.power_spectrum, inputs.sigma_p2, inputs.lam,
+                                            channel_prior=inputs.channel_prior)
         # Var[sum_{i in S} c_i phi_i(r)] = phi_S(r)^T Sigma_SS phi_S(r)
         sigma_star *= np.outer(keep, keep)
         sigma_star = reorder.reorder_ao(mol, sigma_star, src='gpr', dest='pyscf')
@@ -595,6 +597,23 @@ def export_molecule(args, o, p, mol_index, xyz_index, atoms, pred_tensor, inputs
                    comment=title('diff'))
 
 
+def load_hyperparameters(o, p, frac, inputs):
+    """Load the hyperparameters of the covariance into `inputs`: sigma_p^2 and lambda, or the s_c.
+
+    Args:
+        o (types.SimpleNamespace): Options namespace.
+        p (types.SimpleNamespace): Paths namespace.
+        frac (float): Training fraction.
+        inputs (types.SimpleNamespace): Updated in place (sigma_p2, lam, channel_prior).
+    """
+    if o.per_channel:
+        inputs.channel_prior = load_channel_prior(p.channel_prior.format(train_frac=frac),
+                                                  source='regression.py or prior_scale.py')
+    else:
+        inputs.sigma_p2 = prior_scale(o, p, frac)
+        inputs.lam = dtc_lambda(o, p, frac) if o.regression_model==GPR_DTC else None
+
+
 def main():  # noqa: D103
     args = parse_args()
     o, p = read_config(config_path=args.config)
@@ -613,8 +632,9 @@ def main():  # noqa: D103
     args.frac = frac
     # a fitted lambda is only 'fit'/'vte' in the config and the file names: the .cube titles carry
     # its value, falling back to the tag when the fit left no file (the title must not stop a run)
-    args.reg_label = o.reg_tag
-    if o.fit_reg or o.vte_reg:
+    # one ridge per channel: the title names the prior instead of a single lambda
+    args.reg_label = f'{o.reg_tag}, prior_variance = {o.prior_variance}' if o.per_channel else o.reg_tag
+    if (o.fit_reg or o.vte_reg) and not o.per_channel:
         try:
             args.reg_label = f'{dtc_lambda(o, p, frac):.3g} ({o.reg_tag})'
         except RuntimeError:
@@ -634,14 +654,13 @@ def main():  # noqa: D103
         logger.info(msg)
         args.std = False
     inputs = SimpleNamespace(averages=None, ref_elements=None, ref_basis=None, l_factor=None,
-                             l_mm=None, sigma_p2=None, lam=None, model=o.regression_model)
+                             l_mm=None, sigma_p2=None, lam=None, channel_prior=None, model=o.regression_model)
     if args.std:
         inputs.ref_elements = pd.read_csv(p.reference_environments)['q'].to_numpy()
         inputs.ref_basis = Basis(o.basisname, elements=inputs.ref_elements)
         inputs.l_factor = np.load(p.cholesky.format(train_frac=frac))
         _, inputs.l_mm = kmm_cholesky(inputs.ref_basis, inputs.ref_elements, metatensor.load(p.kernel_mm), o.jit)
-        inputs.sigma_p2 = prior_scale(o, p, frac)
-        inputs.lam = dtc_lambda(o, p, frac) if o.regression_model==GPR_DTC else None
+        load_hyperparameters(o, p, frac, inputs)
     pred_tensors = None
     if args.pred or args.diff:
         mts_path = args.mts or pred_path

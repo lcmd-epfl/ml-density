@@ -108,6 +108,30 @@ def predictive_covariance(kself, u, v, sigma_p2, lam):
     return sigma_p2 * (kself - u.T @ u + lam * (v.T @ v))
 
 
+def predictive_covariance_channels(kself, u, v, s_star, sigma_rho2):
+    """DTC predictive covariance under a per-channel prior variance (Article/prior_per_channel.pdf Eq. 8).
+
+        Sigma = S_*(K_** - Q_**) + sigma_rho^2 K_*R A_W^-1 K_*R^T
+
+    with S_* = diag(s_c(k)) and V = L^-1 K_R* built from the factor of A_W = G + sigma_rho^2 K_RR S_R^-1.
+    K_** - Q_** is block-diagonal over channels, so S_* acts on it identically from either side; it
+    is applied as S_*^1/2 (.) S_*^1/2 to keep the result symmetric to the last bit. At s_c = sigma_p^2
+    and sigma_rho^2 = lambda sigma_p^2 this is predictive_covariance().
+
+    Args:
+        kself (np.ndarray): Dense (nao_star, nao_star) exact self-kernel K_**.
+        u (np.ndarray): L_RR^-1 K_R*, shape (nao_ref, nao_star).
+        v (np.ndarray): L^-1 K_R* with L the Cholesky factor of A_W, shape (nao_ref, nao_star).
+        s_star (np.ndarray): (nao_star,) prior variance of each query coefficient's channel.
+        sigma_rho2 (float): The noise variance sigma_rho^2.
+
+    Returns:
+        np.ndarray: Dense (nao_star, nao_star) predictive covariance, in the AO order of kself.
+    """
+    root = np.sqrt(s_star)
+    return root[:, None] * (kself - u.T @ u) * root[None, :] + sigma_rho2 * (v.T @ v)
+
+
 def fit_regularisation(mat, add_k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngrid=REG_NGRID,
                        trace_term=None):
     """Choose lambda by maximizing the DTC marginal likelihood of main.pdf Eq. 23.

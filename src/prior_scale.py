@@ -23,6 +23,12 @@ Both sparse-GP models are supported: the estimator only needs each model's predi
 evaluated at sigma_p^2 = 1, and gpr_PITC's noise ratio is the same o.reg through
 Lambda_i = D_i + eta*M_i^-1.
 
+Under a per-channel prior (`prior_variance = per_zl | per_zln`, Article/prior_per_channel.pdf) there
+is no single sigma_p^2 to calibrate. With fitted ridges the held-out molecules fix their common scale
+(the note's Eq. 23) and the rescaled s_c and sigma_rho^2 are written to p.channel_prior; with a fixed
+`regularisation` regression.py has already calibrated the s_c themselves on these molecules, and this
+script only checks the fixed point it reached. See calibrate_per_channel.
+
 The validation molecules are taken from the *test* set, never the training set: a training
 molecule's residual is an interpolation residual (measured on the sidechains set: baselined MAE
 0.118% on training against 9.20% on test) and would calibrate sigma_p^2 nearly two orders of
@@ -31,6 +37,7 @@ compute_error.py reports over the whole test set remains a held-out number.
 """
 
 import os
+from functools import partial
 import numpy as np
 import pandas as pd
 import ase.io
@@ -43,7 +50,9 @@ from libs.functions import Basis, Subset, get_dataset_paths, make_dummy_mol
 from libs.gp_common import kmm_cholesky, calibration_scale, whitened_quadratic_form
 from libs import dtc_lib, pitc_lib
 from libs.variance_lib import (query_kernel_blocks, molecule_variance_trace, compute_coulomb_metric,
-                               dtc_lambda, coeff_path_formatter, load_predicted_coeffs)
+                               dtc_lambda, coeff_path_formatter, load_predicted_coeffs, validation_molecules)
+from libs.channel_prior import (Channels, HeldOutMoments, load_channel_prior, save_channel_prior,
+                                heldout_channel_shares, predicted_totals)
 from libs.timing import StepTimer
 from libs.logger_setup import setup_logger
 
@@ -53,30 +62,10 @@ logger = setup_logger(__name__, __file__)
 # built by different code paths (a stored file versus pyscf int2c2e), so roundoff-level equality is
 # not expected; anything above this is a convention difference, not noise.
 METRIC_RTOL = 1e-8
-
-
-def validation_molecules(subsets, nmol):
-    """Pick the test molecules sigma_p^2 is calibrated on.
-
-    Taken from the front of the stored test list rather than from the sorted one: training_selection
-    writes it in shuffled order, so a prefix is a random sample of the test set and the same prefix
-    is reproduced by every run of every fraction.
-
-    Args:
-        subsets (.functions.Subset): Train/test split.
-        nmol (int): How many molecules to take; 0 or more than the test set means all of them.
-
-    Returns:
-        np.ndarray[int]: Dataset indices of the validation molecules.
-    """
-    test = subsets.test
-    if nmol <= 0 or nmol >= len(test):
-        if nmol > len(test):
-            logger.warning(f'cv_molecules = {nmol} exceeds the {len(test)} test molecules available; '
-                           'calibrating on all of them. The calibration compute_error.py then '
-                           'reports is in-sample and is 1 by construction.')
-        return test
-    return test[:nmol]
+# How far from 1 the held-out ratio may sit at the fixed point regression.py reached under a
+# per-channel prior with a fixed `regularisation` before it is reported: the exported means are the
+# text copy of the in-process ones (prediction.py writes 18 digits), so only roundoff separates them.
+FIXED_POINT_RTOL = 1e-6
 
 
 def check_metric_consistency(o, p, atoms, positions, imol):
@@ -216,6 +205,101 @@ def report(frac, sigma_p2, observed, predicted, quads, naos, ml_path, *, used):
                 f'min {scaled.min():.3f}, max {scaled.max():.3f}')
 
 
+def exported_mean(c_fmter, o, imol, atoms, _kmat):
+    """The predictive mean prediction.py exported, in the form HeldOutMoments.evaluate asks for.
+
+    Args:
+        c_fmter (Callable[..., str]): Formatter from coeff_path_formatter.
+        o (types.SimpleNamespace): Options namespace.
+        imol (int): Dataset index of the molecule.
+        atoms (np.ndarray[int]): Atomic numbers of the molecule.
+        _kmat (np.ndarray): K_*R, unused: the mean is read back rather than recomputed, so that the
+            calibration scores exactly what compute_error.py will.
+
+    Returns:
+        np.ndarray: The predicted coefficients, GPR AO order.
+    """
+    return load_predicted_coeffs(c_fmter, o, atoms, imol)
+
+
+def calibrate_per_channel(args, o, p, basis, ref_elements, dataset_paths, atomic_numbers, positions,
+                          val_configs, timer):
+    """Held-out calibration under a per-channel prior variance (Article/prior_per_channel.pdf Sec. 6).
+
+    Under `regularisation = fit` the ridges are regression.py's maximum-likelihood ones, and the held-out
+    molecules fix only the common scale (Eq. 23),
+
+        alpha = sum_i eps_i / sum_i [sum_c s_c rho_ic + sigma_rho^2 (pi_i + N_i)],
+
+    by which every s_c and sigma_rho^2 is multiplied; the mean does not move. It is written to
+    p.channel_prior under `prior_scale = cv`, and only reported under `fit`. Under a fixed
+    `regularisation` regression.py has already calibrated the s_c on these molecules, so this checks
+    the fixed point it reached against prediction.py's exported means: alpha is 1 there (property 3
+    of Eq. 22).
+
+    Either way the observed and predicted whitened error are compared per (Z, l), which is where a
+    per-channel prior can be right or wrong beyond its overall scale.
+
+    Args:
+        args (argparse.Namespace): Parsed CLI arguments.
+        o (types.SimpleNamespace): Options namespace.
+        p (types.SimpleNamespace): Paths namespace.
+        basis (.functions.Basis): Basis used for AO indexing.
+        ref_elements (np.ndarray[int]): Reference-environment atomic numbers.
+        dataset_paths (types.SimpleNamespace): Kernel/power-spectrum paths for this subset.
+        atomic_numbers (list[np.ndarray]): Atomic numbers of every dataset molecule.
+        positions (list[np.ndarray]): Coordinates of every dataset molecule.
+        val_configs (np.ndarray[int]): Dataset indices of the validation molecules.
+        timer (.timing.StepTimer): Profiler.
+    """
+    channels = Channels(basis, ref_elements, o.prior_variance)
+    with timer.step('setup: dense K_MM Cholesky (once)'):
+        l_mm = kmm_cholesky(basis, ref_elements, metatensor.load(p.kernel_mm), o.jit)[1]
+    held_out = HeldOutMoments(basis, ref_elements, channels, l_mm, val_configs, atomic_numbers, positions,
+                              dataset_paths, o.basisname, p.clean_coefficients, timer)
+    del l_mm
+    a_mol, n_mol, rho = held_out.a, held_out.n, held_out.rho
+
+    for frac in o.fracs:
+        source = (p.channel_prior_ml if o.fit_reg else p.channel_prior).format(train_frac=frac)
+        prior = load_channel_prior(source, source='regression.py')
+        with timer.step('setup: load Cholesky factor L (once per fraction)'):
+            l_factor = np.load(p.cholesky.format(train_frac=frac))
+        c_fmter = coeff_path_formatter(args, o, p, frac)
+        moments = held_out.evaluate(l_factor, partial(exported_mean, c_fmter, o))
+        del l_factor
+        predicted = predicted_totals(prior, rho, moments, n_mol)
+        alpha = calibration_scale(moments.eps, predicted)
+        logger.info(f'frac = {frac}: {len(val_configs)} validation molecules, observed/predicted = {alpha:.6f} '
+                    f'at the s_c of {source}')
+        if o.fit_reg:
+            scaled = prior._replace(s=alpha*prior.s, sigma_rho2=alpha*prior.sigma_rho2)
+            logger.info(f'  common scale of Eq. 23: alpha = {alpha:.6e}, so sigma_rho^2 = {scaled.sigma_rho2:.6e} '
+                        + ('<- written, and used by variance.py' if o.cv_sigma_p2 else
+                           '(reported only: `prior_scale = fit` keeps the maximum-likelihood scale)'))
+            if o.cv_sigma_p2:
+                prior = scaled
+                predicted = alpha*predicted
+                save_channel_prior(p.channel_prior.format(train_frac=frac), channels, prior.s,
+                                   prior.sigma_rho2, prior.status)
+        elif abs(alpha - 1.0) > FIXED_POINT_RTOL:
+            logger.warning(f'  regression.py calibrated these s_c on the same molecules, so the ratio should '
+                           f'be 1 (Eq. 22, property 3); {alpha:.6f} means the fixed point was not reached or '
+                           'prediction.py was not re-run after regression.py')
+        ratios = moments.eps/predicted
+        logger.info(f'  per-molecule observed/predicted: median {np.median(ratios):.3f}, '
+                    f'min {ratios.min():.3f}, max {ratios.max():.3f}')
+        shares = heldout_channel_shares(channels, prior, a_mol, moments, n_mol)
+        logger.info('  whitened error per (Z, l), summed over the validation molecules (note Eq. 21):')
+        logger.info(f'    {"(Z,l)":6s} {"share":>7s} {"observed":>13s} {"predicted":>13s} {"obs/pred":>9s}')
+        for zl, row in shares.iterrows():
+            logger.info(f'    {zl:6s} {row["share"]:7.3f} {row["observed"]:13.6e} {row["predicted"]:13.6e} '
+                        f'{row["ratio"]:9.3f}')
+
+    timer.report(f'prior_scale.py: {len(o.fracs)*len(val_configs)} validation molecule(s), '
+                 f'P = nao_ref = {basis.nao_for_mol(ref_elements)}', nunits=len(o.fracs)*len(val_configs))
+
+
 def main():  # noqa: D103
     args, o, p = get_settings(return_args=['profile', 'nmol'])
 
@@ -234,8 +318,6 @@ def main():  # noqa: D103
     dataset_paths = get_dataset_paths(p, extra=False)
     ref_elements = pd.read_csv(p.reference_environments)['q'].to_numpy()
     basis = Basis(o.basisname, elements=ref_elements)
-    with timer.step('setup: dense K_MM Cholesky (once)'):
-        _, l_mm = kmm_cholesky(basis, ref_elements, metatensor.load(p.kernel_mm), o.jit)
 
     asemols = ase.io.read(dataset_paths.xyz, ':')
     atomic_numbers = [mol.get_atomic_numbers() for mol in asemols]
@@ -247,6 +329,12 @@ def main():  # noqa: D103
     logger.info(f'calibrating on {len(val_configs)} of {len(subsets.test)} test molecules')
     check_metric_consistency(o, p, atomic_numbers[val_configs[0]], positions[val_configs[0]],
                              val_configs[0])
+    if o.per_channel:
+        calibrate_per_channel(args, o, p, basis, ref_elements, dataset_paths, atomic_numbers, positions,
+                              val_configs, timer)
+        return
+    with timer.step('setup: dense K_MM Cholesky (once)'):
+        _, l_mm = kmm_cholesky(basis, ref_elements, metatensor.load(p.kernel_mm), o.jit)
 
     nprofiled = 0
     for frac in o.fracs:

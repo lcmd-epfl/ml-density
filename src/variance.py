@@ -29,10 +29,39 @@ from libs.variance_lib import (compute_molecule_sigma, molecule_variance_trace, 
                                density_self_repulsion, prior_scale, dtc_lambda,
                                coeff_path_formatter, load_predicted_coeffs,
                                predictive_marginals, save_calibration_marginals)
+from libs.channel_prior import load_channel_prior
 from libs.timing import StepTimer
 from libs.logger_setup import setup_logger
 
 logger = setup_logger(__name__, __file__)
+
+
+def hyperparameters(o, p, frac):
+    """The hyperparameters the covariance of this config is built with, for one training fraction.
+
+    Args:
+        o (types.SimpleNamespace): Options namespace.
+        p (types.SimpleNamespace): Paths namespace.
+        frac (float): Training fraction.
+
+    Returns:
+        tuple: sigma_p^2 and lambda (None under a per-channel prior), sigma_rho^2, and the per-channel
+        prior (None under the global one).
+    """
+    if o.per_channel:
+        # s_c and sigma_rho^2 replace sigma_p^2 and lambda (Article/prior_per_channel.pdf Eq. 8). The
+        # file is regression.py's, except under `regularisation = fit` with `prior_scale = cv`, where
+        # prior_scale.py rescales it.
+        prior = load_channel_prior(p.channel_prior.format(train_frac=frac),
+                                   source='prior_scale.py' if o.fit_reg and o.cv_sigma_p2 else 'regression.py')
+        return None, None, prior.sigma_rho2, prior
+    sigma_p2 = prior_scale(o, p, frac)
+    lam = dtc_lambda(o, p, frac) if o.regression_model==GPR_DTC else None
+    # sigma_rho^2/sigma_p^2, which both models have even though only DTC's Eq. 22 shows it:
+    # gpr_PITC puts it inside Lambda_i = D_i + eta*M_i^-1 during assembly. Only the var_noise
+    # column needs it, the covariance itself being the model's own business.
+    noise_ratio = dtc_lambda(o, p, frac)
+    return sigma_p2, lam, sigma_p2*noise_ratio, None
 
 
 def main():  # noqa: D103
@@ -70,12 +99,7 @@ def main():  # noqa: D103
             l_factor = np.load(p.cholesky.format(train_frac=frac))
         # Per fraction, not once: under `regularisation = fit` / `prior_scale = fit` each
         # fraction has its own value.
-        sigma_p2 = prior_scale(o, p, frac)
-        lam = dtc_lambda(o, p, frac) if o.regression_model==GPR_DTC else None
-        # sigma_rho^2/sigma_p^2, which both models have even though only DTC's Eq. 22 shows it:
-        # gpr_PITC puts it inside Lambda_i = D_i + eta*M_i^-1 during assembly. Only the var_noise
-        # column needs it, the covariance itself being the model's own business.
-        noise_ratio = dtc_lambda(o, p, frac)
+        sigma_p2, lam, sigma_rho2, prior = hyperparameters(o, p, frac)
 
         if not args.extra:
             test_configs = subsets.get_training(frac) if args.training else subsets.get_test()
@@ -92,7 +116,7 @@ def main():  # noqa: D103
             sigma_star = compute_molecule_sigma(o.regression_model, basis, atoms, imol, ref_elements,
                                                  l_factor, l_mm, dataset_paths.kernel, dataset_paths.power,
                                                  sigma_p2, lam,
-                                                 timer=timer)
+                                                 timer=timer, channel_prior=prior)
             with timer.step('trace: Tr(Sigma_c* M)'):
                 var_coul = molecule_variance_trace(sigma_star, metric)
             # The trace is the mean of the error's law; calibration.py tests the whole law, which
@@ -111,14 +135,14 @@ def main():  # noqa: D103
             # on top of the latent c_* that Eq. 22 describes. It belongs to the calibration check
             # only, not to var_relative/var_absolute, which report the model's own uncertainty about
             # the density it predicts.
-            noise = sigma_p2*noise_ratio*basis.nao_for_mol(atoms)
+            noise = sigma_rho2*basis.nao_for_mol(atoms)
             traces.append((imol, var_coul/rho_bl_coul * 100.0, var_coul, noise))
         nprofiled += len(test_configs)
 
         pd.DataFrame(traces, columns=['mol_idx', 'var_relative', 'var_absolute', 'var_noise']).to_csv(
             p.var_trace.format(subset=subset, train_frac=frac), index=False)
         save_calibration_marginals(p.var_calibration.format(subset=subset, train_frac=frac),
-                                   test_configs, marginals, sigma_p2*noise_ratio)
+                                   test_configs, marginals, sigma_rho2)
 
     timer.report(f'variance.py: {nprofiled} {subset} molecule(s), '
                  f'P = nao_ref = {basis.nao_for_mol(ref_elements)}', nunits=nprofiled)

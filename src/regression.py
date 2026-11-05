@@ -7,13 +7,15 @@ import numpy as np
 import pandas as pd
 import scipy.linalg as spl
 from numba import jit
+import ase.io
 import metatensor
-from libs.tmap import vector2tmap
+from libs.tmap import vector2tmap, tmap2averages
 from libs.config import get_settings
 from libs.config_utils import GPR_DTC, GPR_PITC
-from libs.functions import Basis
+from libs.functions import Basis, Subset, get_dataset_paths
 from libs.gp_common import kmm_cholesky, robust_cholesky
-from libs import dtc_lib, pitc_lib
+from libs.variance_lib import validation_molecules
+from libs import dtc_lib, pitc_lib, channel_prior
 from libs.logger_setup import setup_logger
 
 logger = setup_logger(__name__, __file__)
@@ -88,6 +90,9 @@ def main():  # noqa: D103
     else:
         k_MM = metatensor.load(p.kernel_mm)
         idx = basis.sparse_indices(ref_elements)
+        if o.per_channel:
+            regress_per_channel(o, p, basis, ref_elements, idx, k_MM, mat)
+            return
 
         for frac in o.fracs:
             target_vec = np.loadtxt(p.target_vec.format(train_frac=frac))
@@ -161,6 +166,231 @@ def fit_reg(o, p, basis, idx, k_MM, frac, mat, gram_file, target_vec):
     logger.info(f'fitted regularisation lambda = {reg:.6e} ({route}, {int(n_ao)} training AO coefficients)')
     np.savetxt(p.fitted_reg.format(train_frac=frac), [reg])
     return reg
+
+
+def regress_per_channel(o, p, basis, ref_elements, idx, k_MM, mat):
+    """gpr_DTC with one prior variance per channel (`prior_variance = per_zl | per_zln`).
+
+    The system is A_W = G + sum_c lambda_c K_RR^(c), lambda_c = sigma_rho^2/s_c (Article/
+    prior_per_channel.pdf Eq. 7): the Gram matrix and target vector of a global-prior run, with the
+    ridge of each K_RR block set per channel. Two routes choose the ridges (its Sec. 9):
+
+    - `regularisation = fit`: maximum likelihood. The global lambda is fitted first, exactly as for
+      the global prior, and the per-channel fit starts from it. The maximum-likelihood s_c and
+      sigma_rho^2 go to p.channel_prior_ml; under `prior_scale = cv` prior_scale.py then rescales
+      them on held-out molecules.
+    - a number lambda (with `prior_scale = cv`): the s_c are calibrated on held-out molecules at
+      sigma_rho^2 pinned to lambda times the global held-out sigma_p^2, iterated to the fixed point.
+      They go straight to p.channel_prior, since nothing downstream changes them.
+
+    Args:
+        o (SimpleNamespace): Configured options.
+        p (SimpleNamespace): Configured paths.
+        basis (.functions.Basis): Basis used for AO indexing.
+        ref_elements (np.ndarray[int]): Atomic number of each reference environment.
+        idx (np.ndarray): Sparse AO start indices per reference and l.
+        k_MM (metatensor.TensorMap): Reference-reference kernel.
+        mat (np.ndarray): The (P, P) scratch matrix. Overwritten.
+    """
+    channels = channel_prior.Channels(basis, ref_elements, o.prior_variance)
+    kernel = channel_prior.ChannelKernel(k_MM, idx, basis.nmax, channels)
+    logger.info(f'prior_variance = {o.prior_variance}: {channels.ngroups} prior variances over '
+                f'{len(channels)} (element, l, n) channels')
+    for frac in o.fracs:
+        target_vec = np.loadtxt(p.target_vec.format(train_frac=frac))
+        gram_file = p.gram_mat.format(train_frac=frac)
+        quad, n_ao = np.loadtxt(p.ml_terms.format(train_frac=frac))
+        if not o.fit_reg:
+            heldout_per_channel(o, p, basis, ref_elements, idx, k_MM, kernel, channels, frac, mat,
+                                gram_file, target_vec, quad, n_ao)
+            continue
+        lam0 = fit_reg(o, p, basis, idx, k_MM, frac, mat, gram_file, target_vec)
+        fill_matrix_channels(mat, kernel, gram_file, o.jit, np.zeros(len(channels)))
+        ridges, summary = channel_prior.fit_channel_ridges(mat, kernel, channels, target_vec, quad, n_ao, lam0)
+        fill_matrix_channels(mat, kernel, gram_file, o.jit, ridges)
+        _, sigma_rho2 = save_channel_gpr(o, p, basis, ref_elements, frac, mat, target_vec, quad, n_ao)
+        off = set(summary['at_ceiling'])
+        status = ['ml_off' if channels.group_keys[g] in off else 'ml' for g in channels.group]
+        prior = channel_prior.ChannelPrior(keys=channels.keys, s=sigma_rho2/ridges, sigma_rho2=sigma_rho2,
+                                           status=status)
+        channel_prior.save_channel_prior(p.channel_prior_ml.format(train_frac=frac), channels, prior.s,
+                                         sigma_rho2, status)
+        channel_prior.log_channel_prior(channels, prior, 'type-II maximum-likelihood prior (Eqs. 12-14)')
+        if o.cv_sigma_p2:
+            logger.info('`prior_scale = cv`: the variance will use these s_c and sigma_rho^2 rescaled by '
+                        'the held-out common scale of Eq. 23 -- run prior_scale.py after prediction.py')
+
+
+def heldout_per_channel(o, p, basis, ref_elements, idx, k_MM, kernel, channels, frac, mat, gram_file,
+                        target_vec, quad, n_ao):
+    """Calibrate the s_c on held-out molecules at a pinned noise variance (prior_per_channel.pdf Sec. 6).
+
+    Iteration 0 is the global model at the configured lambda, built exactly as a fixed-lambda run
+    builds it. Its held-out residuals give main.pdf Eq. 34, and sigma_rho^2 is pinned at lambda
+    times that value, inside the region where the mean does not depend on the ridges. Each further
+    iteration solves the moment system of Eq. 22 for the s_c with the residuals of the current mean,
+    re-solves A_W at the ridges sigma_rho^2/s_c, and repeats until no s_c moves. Finally the common
+    scale of Eq. 23 matches the total held-out error, which the tied channels otherwise break.
+
+    Args:
+        o (SimpleNamespace): Configured options.
+        p (SimpleNamespace): Configured paths.
+        basis (.functions.Basis): Basis used for AO indexing.
+        ref_elements (np.ndarray[int]): Atomic number of each reference environment.
+        idx (np.ndarray): Sparse AO start indices per reference and l.
+        k_MM (metatensor.TensorMap): Reference-reference kernel.
+        kernel (.channel_prior.ChannelKernel): K_RR by channel.
+        channels (.channel_prior.Channels): Channel bookkeeping.
+        frac (float): Training fraction, formatted into every path.
+        mat (np.ndarray): The (P, P) scratch matrix. Overwritten.
+        gram_file (str): Path to the packed Gram-matrix binary file.
+        target_vec (np.ndarray): The right-hand side.
+        quad (float): (c~_T - c_av)^T M_T (c~_T - c_av), from p.ml_terms.
+        n_ao (float): N_T, from p.ml_terms.
+    """
+    lam = o.reg
+    dataset_paths = get_dataset_paths(p, extra=False)
+    asemols = ase.io.read(dataset_paths.xyz, ':')
+    molecules = validation_molecules(Subset(p.train_test_sets), o.cv_nmol)
+    logger.info(f'held-out calibration of the s_c on {len(molecules)} test molecules, lambda = {lam}')
+    # Built before `mat` is first written, and with the dense K_RR dropped at once: the static
+    # moments need L_RR, every later step only the factor of A_W, so the two are never held together.
+    l_mm = kmm_cholesky(basis, ref_elements, k_MM, o.jit)[1]
+    held_out = channel_prior.HeldOutMoments(basis, ref_elements, channels, l_mm, molecules,
+                                            [mol.get_atomic_numbers() for mol in asemols],
+                                            [mol.get_positions() for mol in asemols],
+                                            dataset_paths, o.basisname, p.clean_coefficients)
+    del l_mm
+    gc.collect()
+    av_coefs = tmap2averages(metatensor.load(p.spherical_averages))
+    a_mol, n_mol, rho = held_out.a, held_out.n, held_out.rho
+
+    s = partition = sigma_rho2 = ridges = None
+    for iteration in range(channel_prior.HELDOUT_MAXITER + 1):
+        if ridges is None:
+            mat[:] = 0   # as main() does: fill_matrix writes only the lower triangle
+            fill_matrix(mat, k_MM, gram_file, idx, basis.nmax, o.jit, lam)
+        else:
+            fill_matrix_channels(mat, kernel, gram_file, o.jit, ridges)
+        l_factor, used_jit = robust_cholesky(mat, 0.0)
+        if used_jit > 0.0:
+            logger.warning(f'A_W needed relative jitter {used_jit} to be positive definite')
+        x = spl.cho_solve((l_factor, True), target_vec)
+        moments = held_out.evaluate(l_factor, channel_prior.weights_mean(basis, av_coefs, x))
+        del l_factor
+        gc.collect()
+        if sigma_rho2 is None:
+            sigma_p2 = channel_prior.global_heldout_scale(moments, rho, n_mol, lam)
+            sigma_rho2 = lam*sigma_p2
+            logger.info(f'iteration 0 (global prior): main.pdf Eq. 34 gives sigma_p^2 = {sigma_p2:.6e}; '
+                        f'sigma_rho^2 pinned at lambda sigma_p^2 = {sigma_rho2:.6e}')
+        else:
+            prior = channel_prior.ChannelPrior(channels.keys, s, sigma_rho2, [])
+            ratio = moments.eps.sum() / channel_prior.predicted_totals(prior, rho, moments, n_mol).sum()
+            logger.info(f'iteration {iteration}: observed/predicted held-out error at the current s_c = {ratio:.6f}')
+        solution = channel_prior.solve_moment_system(a_mol, moments.e - sigma_rho2*(moments.pi + n_mol),
+                                                     n_mol, channels, partition)
+        change = np.inf if s is None else float(np.abs(np.log(solution.s/s)).max())
+        stable = partition is not None and solution.partition == partition
+        s, partition = solution.s, solution.partition
+        ridges = sigma_rho2 / s
+        ntied = sum(status != 'heldout' for status in channel_prior.partition_status(channels, partition))
+        logger.info(f'iteration {iteration}: s_c in [{s.min():.3e}, {s.max():.3e}], {ntied} of {len(channels)} '
+                    f'channels tied, ridges in [{ridges.min():.2e}, {ridges.max():.2e}], '
+                    f'max |d ln s_c| = {change:.2e}')
+        if stable and change < channel_prior.HELDOUT_TOL:
+            break
+    else:
+        logger.warning(f'the held-out fixed point did not converge in {channel_prior.HELDOUT_MAXITER} '
+                       f'iterations (last max |d ln s_c| = {change:.2e}); the last s_c are used')
+
+    s, sigma_rho2 = heldout_common_scale(channels, s, sigma_rho2, moments, rho, n_mol)
+    fill_matrix_channels(mat, kernel, gram_file, o.jit, ridges)
+    save_channel_gpr(o, p, basis, ref_elements, frac, mat, target_vec, quad, n_ao)
+    status = channel_prior.partition_status(channels, partition)
+    channel_prior.save_channel_prior(p.channel_prior.format(train_frac=frac), channels, s, sigma_rho2, status)
+    channel_prior.log_channel_prior(channels, channel_prior.ChannelPrior(channels.keys, s, sigma_rho2, status),
+                                    'held-out prior (Eq. 22 at pinned sigma_rho^2)')
+
+
+def heldout_common_scale(channels, s, sigma_rho2, moments, rho, n_mol):
+    """Rescale the held-out s_c and sigma_rho^2 by the common scale of Eq. 23.
+
+    A tied channel's own moment equation is replaced by "take the parent's value", so the fixed
+    point no longer matches the total held-out error (property 3 of Eq. 22): measured at dz
+    n_R = 256 it over-predicts it 1.7-fold. One common factor on every s_c and on sigma_rho^2 restores
+    the total and leaves the ridges -- hence the weights and the mean -- those of the fixed point.
+
+    Args:
+        channels (.channel_prior.Channels): Channel bookkeeping.
+        s (np.ndarray): (nchannels,) variances of the fixed point.
+        sigma_rho2 (float): The pinned noise variance.
+        moments (.channel_prior.Moments): At the last iteration.
+        rho (np.ndarray): (nmol, nchannels) rho_ic.
+        n_mol (np.ndarray): (nmol, nchannels) AO counts.
+
+    Returns:
+        tuple[np.ndarray, float]: alpha s and alpha sigma_rho^2.
+    """
+    prior = channel_prior.ChannelPrior(channels.keys, s, sigma_rho2, [])
+    alpha = moments.eps.sum() / channel_prior.predicted_totals(prior, rho, moments, n_mol).sum()
+    logger.info(f'common scale of Eq. 23 on the same molecules: alpha = {alpha:.6f}, so sigma_rho^2 = '
+                f'{alpha*sigma_rho2:.6e} and every s_c is multiplied by it (the ridges do not change)')
+    return alpha*s, alpha*sigma_rho2
+
+
+def fill_matrix_channels(mat, kernel, gram_file, jitter, ridges):
+    """Assemble A_W = G + sum_c lambda_c K_RR^(c), the per-channel counterpart of fill_matrix.
+
+    Args:
+        mat (np.ndarray): (P, P) matrix, overwritten with the lower triangle of A_W.
+        kernel (.channel_prior.ChannelKernel): K_RR by channel.
+        gram_file (str): Path to packed Gram-matrix binary file.
+        jitter (float): Diagonal jitter added after unpacking the Gram matrix, as in fill_matrix.
+        ridges (np.ndarray): (nchannels,) lambda_c.
+    """
+    mat[:] = 0
+    data = np.fromfile(gram_file)
+    unravel_tril(mat, data, jitter)
+    del data
+    gc.collect()
+    kernel.add(mat, ridges)
+
+
+def save_channel_gpr(o, p, basis, ref_elements, frac, mat, target_vec, quad, n_ao):
+    """Factorize A_W, solve for the weights and save both, as save_gpr does for the global prior.
+
+    Args:
+        o (SimpleNamespace): Configured options.
+        p (SimpleNamespace): Configured paths.
+        basis (.functions.Basis): Basis used for AO indexing.
+        ref_elements (np.ndarray[int]): Atomic number of each reference environment.
+        frac (float): Training fraction, formatted into every path.
+        mat (np.ndarray): A_W, lower triangle filled.
+        target_vec (np.ndarray): The right-hand side.
+        quad (float): (c~_T - c_av)^T M_T (c~_T - c_av), from p.ml_terms.
+        n_ao (float): N_T, from p.ml_terms.
+
+    Returns:
+        tuple[np.ndarray, float]: The weights, and sigma_rho^2 of Eq. 12 at these ridges (the
+        maximum-likelihood common scale; logged on every route).
+    """
+    l_factor, used_jit = robust_cholesky(mat, 0.0)
+    if used_jit > 0.0:
+        logger.warning(f'{o.regression_model} system needed relative jitter {used_jit} to be positive definite')
+    x = spl.cho_solve((l_factor, True), target_vec)
+    np.save(p.cholesky.format(train_frac=frac), l_factor)
+    # The weights are the plain solve, as in every global-prior cell; Eq. 12 needs t^T A^-1 t more
+    # accurately than that solve gives it (channel_prior.refined_quadratic). Eq. 26 at lambda = 1 is
+    # Eq. 12, (quad - t^T A^-1 t)/N_T, with the same positivity check.
+    _, t_ainv_t = channel_prior.refined_quadratic(l_factor, mat, target_vec)
+    del l_factor
+    gc.collect()
+    sigma_rho2 = dtc_lib.fit_prior_scale(quad, t_ainv_t, n_ao, 1.0)
+    logger.info(f'type-II maximum-likelihood noise variance at these ridges sigma_rho^2 = {sigma_rho2:.6e} '
+                f'(Eq. 12, from {int(n_ao)} training AO coefficients)')
+    metatensor.save(p.weights.format(train_frac=frac), vector2tmap(ref_elements, basis.llist, x))
+    return x, sigma_rho2
 
 
 @jit(nopython=True)

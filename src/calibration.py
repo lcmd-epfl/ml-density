@@ -244,7 +244,9 @@ def main():  # noqa: D103
                     reliability(PANELS[1], lowdin**2, var_lowdin, 2.0*var_lowdin**2),
                     reliability(PANELS[2], residual**2, var_raw, 2.0*var_raw**2)]
         cell = (f'{o.regression_model}, M = {o.M}, regularisation = {o.reg_tag}, '
-                f'prior_scale = {o.sigma_p2 if o.sigma_p2 is not None else "fit"}, train_frac = {frac}, '
+                f'prior_scale = {o.sigma_p2 if o.sigma_p2 is not None else "fit"}, '
+                + (f'prior_variance = {o.prior_variance}, ' if o.per_channel else '')
+                + f'train_frac = {frac}, '
                 f'{subset} set ({len(molecules)} molecules); config {args.config}. ')
         outputs = [p.calibration_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
         plot_calibration(curves, outputs, title=f'Calibration curves, {o.regression_model}',
