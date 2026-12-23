@@ -13,6 +13,10 @@ whole test set. This script draws two figures that resolve it:
                       against its root-mean variance (RMV). It tests the predicted variance
                       point by point, which <eps>/<V> = 1 cannot: that holds whenever the bins'
                       errors balance out.
+  p.reliability_vshare_plot  the same diagrams over bins that each hold an equal share of the summed
+                      predicted variance instead of an equal number of points: where the variance
+                      budget is right or wrong, rather than how a typical data point fares. The
+                      numbers of points per bin then differ by orders of magnitude.
 
 Under the model (Eqs. 15 + 22, as stated under eq:sigmapcv of main.tex) the residual against the
 fitted coefficients is Delta = c~ - mu ~ N(0, Sigma_c* + sigma_rho^2 M^-1). With
@@ -61,9 +65,10 @@ from libs.config import get_settings
 from libs.functions import Subset, get_dataset_paths, make_dummy_mol
 from libs.tmap import tmap_add
 from libs.variance_lib import compute_coulomb_metric, metric_sqrt, load_calibration_marginals
-from libs.calibration_lib import (RELIABILITY_BINS, GAUSS_L_KURT, gaussian_pit, summarise,
+from libs.calibration_lib import (RELIABILITY_BINS, COUNT_BINS, VARIANCE_BINS, GAUSS_L_KURT, gaussian_pit, summarise,
                                   null_area, reliability, weighted_chi2_pit, shape_summary, plot_calibration,
                                   plot_reliability)
+from libs.calibration_export import write_summary
 from libs.logger_setup import setup_logger
 
 logger = setup_logger(__name__, __file__)
@@ -153,6 +158,24 @@ def molecule_terms(o, p, prediction, averages, atoms, positions, imol, marginals
                          residual, var_coeff + sigma_rho2*minv_diag, imhof_err, warned, deviation)
 
 
+def report_reliability(diagrams):
+    """Log one set of reliability diagrams: regime, ENCE and the end bins, and the per-bin counts.
+
+    Args:
+        diagrams (list[calibration_lib.Reliability]): The three panels, all with the same binning.
+    """
+    rule = {COUNT_BINS: 'equal-count', VARIANCE_BINS: 'equal-share-of-summed-variance'}[diagrams[0].binning]
+    logger.info(f'  reliability (RMSE against RMV over {RELIABILITY_BINS} {rule} bins of predicted variance):')
+    for diagram in diagrams:
+        logger.info(f'  {diagram.label:<23s} {diagram.regime:<15s}  ENCE {diagram.ence:.4f}   (noise floor '
+                    f'{diagram.null_ence:.4f})   RMSE/RMV {diagram.rmse[0]/diagram.rmv[0]:.3f} in the '
+                    f'lowest-variance bin, {diagram.rmse[-1]/diagram.rmv[-1]:.3f} in the highest   '
+                    f'sum |log(RMSE/RMV)| {diagram.over:.3f} above + {diagram.under:.3f} below')
+        if diagram.binning == VARIANCE_BINS:
+            logger.info(f'  {"":<23s} RMSE/RMV per bin {" ".join(f"{r:.2f}" for r in diagram.rmse/diagram.rmv)}; '
+                        f'points per bin {" ".join(str(c) for c in diagram.counts)}')
+
+
 def report(subset, frac, curves, diagrams, shapes, eps, predicted, imhof_errs, nwarned, deviation, outputs):
     """Log what the figures show, with the numbers behind each regime label, and the shape statistics.
 
@@ -160,7 +183,8 @@ def report(subset, frac, curves, diagrams, shapes, eps, predicted, imhof_errs, n
         subset (str): 'test' or 'training'.
         frac (float): Training fraction.
         curves (list[calibration_lib.Curve]): The three calibration-curve panels.
-        diagrams (list[calibration_lib.Reliability]): The three reliability panels.
+        diagrams (list[calibration_lib.Reliability]): The reliability panels: three per binning, the
+            equal-count ones first.
         shapes (list[calibration_lib.Shape]): The three panels' normal-score L-moments.
         eps (np.ndarray): Per-molecule density errors.
         predicted (np.ndarray): Per-molecule V = Tr(Sigma_c* M) + sigma_rho^2 n.
@@ -177,12 +201,8 @@ def report(subset, frac, curves, diagrams, shapes, eps, predicted, imhof_errs, n
         logger.info(f'  {curve.label:<23s} {curve.regime:<15s}  area {curve.area:.4f} = {curve.above:.4f} '
                     f'above + {curve.below:.4f} below the diagonal   (noise floor {null_area(curve.n):.4f})   '
                     f'D = {curve.d:+.4f} ({rule})   <u> = {curve.mean_pit:.4f}')
-    logger.info(f'  reliability (RMSE against RMV over {RELIABILITY_BINS} equal-count bins of predicted variance):')
-    for diagram in diagrams:
-        logger.info(f'  {diagram.label:<23s} {diagram.regime:<15s}  ENCE {diagram.ence:.4f}   (noise floor '
-                    f'{diagram.null_ence:.4f})   RMSE/RMV {diagram.rmse[0]/diagram.rmv[0]:.3f} in the '
-                    f'lowest-variance bin, {diagram.rmse[-1]/diagram.rmv[-1]:.3f} in the highest   '
-                    f'sum |log(RMSE/RMV)| {diagram.over:.3f} above + {diagram.under:.3f} below')
+    for start in range(0, len(diagrams), len(PANELS)):
+        report_reliability(diagrams[start:start + len(PANELS)])
     logger.info(f'  shape (normal scores Phi^-1(u), the residual over its predicted sd for a coefficient; N(0, 1) '
                 f'when the law is right: mean 0, var 1, L-skew 0, L-kurt {GAUSS_L_KURT:.4f}; 95 % intervals over '
                 'molecules):')
@@ -240,9 +260,11 @@ def main():  # noqa: D103
                   summarise(PANELS[1], gaussian_pit(lowdin, var_lowdin), one_sided=False),
                   summarise(PANELS[2], gaussian_pit(residual, var_raw), one_sided=False)]
         # A squared N(0, v) residual has variance 2 v^2.
-        diagrams = [reliability(PANELS[0], eps, predicted, [t.eps_var for t in terms]),
-                    reliability(PANELS[1], lowdin**2, var_lowdin, 2.0*var_lowdin**2),
-                    reliability(PANELS[2], residual**2, var_raw, 2.0*var_raw**2)]
+        eps_var = [t.eps_var for t in terms]
+        diagrams, diagrams_v = ([reliability(PANELS[0], eps, predicted, eps_var, binning=binning),
+                                 reliability(PANELS[1], lowdin**2, var_lowdin, 2.0*var_lowdin**2, binning=binning),
+                                 reliability(PANELS[2], residual**2, var_raw, 2.0*var_raw**2, binning=binning)]
+                                for binning in (COUNT_BINS, VARIANCE_BINS))
         cell = (f'{o.regression_model}, M = {o.M}, regularisation = {o.reg_tag}, '
                 f'prior_scale = {o.sigma_p2 if o.sigma_p2 is not None else "fit"}, '
                 + (f'prior_variance = {o.prior_variance}, ' if o.per_channel else '')
@@ -254,14 +276,21 @@ def main():  # noqa: D103
         rel_outputs = [p.reliability_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
         plot_reliability(diagrams, rel_outputs, title=f'Reliability diagrams, {o.regression_model}',
                          description=cell + '; '.join(f'{d.label}: {d.regime}, ENCE {d.ence:.4f}' for d in diagrams))
+        relv_outputs = [p.reliability_vshare_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
+        plot_reliability(diagrams_v, relv_outputs,
+                         title=f'Reliability diagrams over bins of equal summed variance, {o.regression_model}',
+                         description=cell + '; '.join(f'{d.label}: {d.regime}, ENCE {d.ence:.4f}' for d in diagrams_v))
         # A coefficient's normal score is its residual over the predicted sd exactly (u = Phi(z)), so z
         # is used as it is rather than round-tripped through the PIT and its clipping.
         mol_scores = np.array([t.score for t in terms])
         shapes = [shape_summary(PANELS[0], mol_scores[:, None], ntail=sum(t.tail for t in terms)),
                   shape_summary(PANELS[1], [t.lowdin/np.sqrt(t.var_lowdin) for t in terms]),
                   shape_summary(PANELS[2], [t.residual/np.sqrt(t.var_raw) for t in terms])]
-        report(subset, frac, curves, diagrams, shapes, eps, predicted, np.array([t.imhof_err for t in terms]),
-               sum(t.warned for t in terms), max(t.deviation for t in terms), outputs + rel_outputs)
+        report(subset, frac, curves, diagrams + diagrams_v, shapes, eps, predicted,
+               np.array([t.imhof_err for t in terms]), sum(t.warned for t in terms), max(t.deviation for t in terms),
+               outputs + rel_outputs + relv_outputs)
+        write_summary(p.calibration_plot.format(subset=subset, train_frac=frac, ext='summary.json'),
+                      o, args, subset, frac, curves, diagrams, shapes, eps, predicted, diagrams_vshare=diagrams_v)
 
 
 if __name__=='__main__':

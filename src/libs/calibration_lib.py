@@ -66,6 +66,16 @@ MIXED_SHARE = 0.25
 # span decades, so equal widths would leave all but the first bin nearly empty (FIG 9's last bin
 # already holds 3 of its 400 points).
 RELIABILITY_BINS = 10
+# How the sorted data points are cut into those bins (reliability's `binning`):
+#   COUNT_BINS     equal numbers of points, the paper's rule above: every data point weighs the same.
+#   VARIANCE_BINS  equal shares of the summed predicted variance: every bin carries 1/nbins of the
+#                  variance budget, so the diagram says where that budget is right or wrong. On QM7's
+#                  Löwdin coefficients the noise-floor coefficients (~10 % of the points, 0.3 % of the
+#                  variance) fill a bin of their own under COUNT_BINS and merge into the first one here,
+#                  while the largest-variance tenth of the points spreads over seven bins.
+# Equal widths of log sigma^2 were tried and left out: their edges follow the extreme values, and the
+# top bins hold a few hundred correlated coefficients of a handful of molecules.
+COUNT_BINS, VARIANCE_BINS = 'count', 'variance'
 
 # L-kurtosis of a normal law, 30 arctan(sqrt 2)/pi - 9 (Hosking 1990); its L-skewness is 0.
 GAUSS_L_KURT = 30.0*np.arctan(np.sqrt(2.0))/np.pi - 9.0
@@ -149,6 +159,9 @@ class Reliability(NamedTuple):
     over: float             # sum of log(RMSE/RMV) over the bins above the diagonal
     under: float            # sum of log(RMV/RMSE) over the bins below it
     regime: str             # OVER, UNDER or MIXED
+    binning: str            # COUNT_BINS or VARIANCE_BINS
+    counts: np.ndarray      # number of data points in each bin
+    shares: np.ndarray      # each bin's share of the summed predicted variance
 
 
 class Shape(NamedTuple):
@@ -420,7 +433,38 @@ def summarise(label, pit, *, one_sided):
                  regime, one_sided)
 
 
-def reliability(label, sq_error, variance, sq_error_var, nbins=RELIABILITY_BINS):
+def bin_edges(variance_sorted, nbins, binning):
+    """Where to cut variances sorted in ascending order into reliability bins.
+
+    Under VARIANCE_BINS a point goes to bin floor(nbins x the share of the summed variance held by
+    the points before it), so each bin holds 1/nbins of the sum to within one point. A point holding
+    more than 1/nbins on its own closes its bin early and the bins it spans are dropped, so fewer than
+    nbins can come back.
+
+    Args:
+        variance_sorted (np.ndarray): Predicted variances, ascending, all positive.
+        nbins (int): Number of bins asked for; at most the number of points.
+        binning (str): COUNT_BINS or VARIANCE_BINS.
+
+    Returns:
+        np.ndarray[int]: Strictly increasing split indices for np.split, without 0 and len.
+
+    Raises:
+        ValueError: An unknown binning.
+    """
+    n = len(variance_sorted)
+    if binning == COUNT_BINS:
+        sizes = [len(b) for b in np.array_split(np.arange(n), nbins)]
+        return np.cumsum(sizes)[:-1]
+    if binning == VARIANCE_BINS:
+        before = np.concatenate(([0.0], np.cumsum(variance_sorted)[:-1]))/variance_sorted.sum()
+        cuts = np.searchsorted(before, np.arange(1, nbins)/nbins, side='left')
+        return np.unique(cuts[(cuts > 0) & (cuts < n)])
+    msg = f'binning must be {COUNT_BINS!r} or {VARIANCE_BINS!r}, not {binning!r}'
+    raise ValueError(msg)
+
+
+def reliability(label, sq_error, variance, sq_error_var, nbins=RELIABILITY_BINS, binning=COUNT_BINS):
     """Squared errors binned by predicted variance: one reliability diagram (Dai et al.'s FIG 9b).
 
     The standard error drawn on each RMSE comes from the observed spread of its bin's squared errors
@@ -436,14 +480,19 @@ def reliability(label, sq_error, variance, sq_error_var, nbins=RELIABILITY_BINS)
         variance (np.ndarray): Their predicted means: V, or the Gaussian marginals' variances.
         sq_error_var (np.ndarray): Their predicted variances: 2 sum_k w_k^2 for a weighted chi^2
             law, 2 v^2 for a squared N(0, v) residual.
-        nbins (int): Number of equal-count bins; capped at the number of data points.
+        nbins (int): Number of bins; capped at the number of data points.
+        binning (str): COUNT_BINS (equal numbers of points) or VARIANCE_BINS (equal shares of the
+            summed variance); see RELIABILITY_BINS. ENCE, its noise floor and the regime are the same
+            formulas over whichever bins result, so under VARIANCE_BINS they weigh the bins by the
+            variance budget instead of by the number of points.
 
     Returns:
         Reliability: The diagram and its summary numbers.
     """
     sq_error, variance, sq_error_var = (np.asarray(a, dtype=float).ravel()
                                         for a in (sq_error, variance, sq_error_var))
-    bins = np.array_split(np.argsort(variance, kind='stable'), min(nbins, len(variance)))
+    order = np.argsort(variance, kind='stable')
+    bins = np.split(order, bin_edges(variance[order], min(nbins, len(variance)), binning))
     mse = np.array([sq_error[b].mean() for b in bins])
     mv = np.array([variance[b].mean() for b in bins])
     mse_err = np.array([sq_error[b].std(ddof=1)/np.sqrt(len(b)) if len(b) > 1 else np.nan for b in bins])
@@ -455,7 +504,8 @@ def reliability(label, sq_error, variance, sq_error_var, nbins=RELIABILITY_BINS)
     regime = MIXED if crossing else (OVER if over > under else UNDER)
     return Reliability(label, rmv, rmse, mse_err/(2.0*rmse), len(variance),
                        float(np.mean(np.abs(rmv - rmse)/rmv)),
-                       float(np.mean(np.sqrt(2.0/np.pi)*null_sd/(2.0*mv))), over, under, regime)
+                       float(np.mean(np.sqrt(2.0/np.pi)*null_sd/(2.0*mv))), over, under, regime, binning,
+                       np.array([len(b) for b in bins]), np.array([variance[b].sum() for b in bins])/variance.sum())
 
 
 def l_moment_ratios(x):
@@ -591,8 +641,14 @@ def draw_reliability_panel(ax, diagram, *, ylabel):
     ax.fill_between(diagram.rmv, diagram.rmv, diagram.rmse, color=IDEAL_COLOR, alpha=FILL_ALPHA, linewidth=0.0)
     ax.errorbar(diagram.rmv, diagram.rmse, yerr=(lower, upper), color=REGIME_COLOR[diagram.regime], marker='o',
                 markersize=4.5, elinewidth=1.0, capsize=0.0)
-    ax.set(xscale='log', yscale='log', xlim=(lo, hi), ylim=(lo, hi), xlabel='RMV (a.u.)', title=diagram.label)
+    title = diagram.label if diagram.binning == COUNT_BINS else f'{diagram.label}\nbins of equal summed variance'
+    ax.set(xscale='log', yscale='log', xlim=(lo, hi), ylim=(lo, hi), xlabel='RMV (a.u.)', title=title)
     ax.set_box_aspect(1.0)
+    if diagram.binning == VARIANCE_BINS:
+        # The bins no longer hold equal numbers of points; the first one says how lopsided that is.
+        ax.annotate(f'{diagram.counts[0]/diagram.n:.0%} of the points', (diagram.rmv[0], diagram.rmse[0]),
+                    xytext=(6.0, -4.0), textcoords='offset points', ha='left', va='top', fontsize=8.5,
+                    color='#4D4D4D')
     if np.log10(hi/lo) >= 1.0:
         # Over a decade or more the decades carry enough labels; matplotlib's minor ones then collide.
         ax.xaxis.set_minor_formatter(NullFormatter())

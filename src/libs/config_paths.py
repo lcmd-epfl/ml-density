@@ -276,6 +276,8 @@ def read_config(config_path=defaults.config, *, print_help=False):
         paths.var_calibration         = f'{p['_predictfilebase']}_varcalib_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{pv}{sp2_tag}.npz'
         paths.calibration_plot        = f'{p['_predictfilebase']}_calibration_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{pv}{sp2_tag}.{{ext}}'
         paths.reliability_plot        = f'{p['_predictfilebase']}_reliability_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{pv}{sp2_tag}.{{ext}}'
+        # The same diagrams over bins of equal summed predicted variance (calibration_lib.VARIANCE_BINS).
+        paths.reliability_vshare_plot = f'{p['_predictfilebase']}_reliabilityV_{{subset}}_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{pv}{sp2_tag}.{{ext}}'
         # Written by regression.py only when eta is fitted; read back by whatever needs the number
         # itself rather than just a file name (variance_lib.dtc_lambda). Under a per-channel prior it
         # is the global maximum-likelihood lambda the ridge fit starts from, kept for comparison.
