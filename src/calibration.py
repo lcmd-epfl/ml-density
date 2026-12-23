@@ -46,6 +46,14 @@ wrong shape (tau_4, also after rescaling each molecule), which the two figures c
 Per molecule the scores come from the Imhof PIT (the saddlepoint r* beyond its resolution), per
 coefficient they are z = residual / sd.
 
+With --no-noise the same three panels test the law without the noise sigma_rho^2 M^-1, i.e. the law
+of the exact coefficients' residual c - mu ~ N(0, Sigma_c*), while the residual is still the one
+against the fitted c~: weights g_k, variances G_kk and (Sigma_c*)_kk, V = Tr(Sigma_c* M). It shows how
+much of the calibration the noise term carries. Coefficients outside the model's span (variance below
+SPAN_RTOL of their molecule's largest, some exactly 0) have a point-mass law without the noise and leave
+the two coefficient panels; the log gives their number. Its figures are tagged _nonoise and its summary is
+written as <stem>_nonoise.json (not *.summary.json, so the collectors of the base summaries skip it).
+
 Needs variance.py to have been run for the same subset and fraction since it began writing
 p.var_calibration. All test molecules are used, including the cv_molecules that `prior_scale = cv`
 calibrated sigma_p^2 on, exactly as compute_error.py does.
@@ -79,6 +87,9 @@ logger = setup_logger(__name__, __file__)
 # is ~1e10, which costs about its square root in digits; anything beyond that is a stale or mixed
 # file, not roundoff.
 CHECK_RTOL = 1e-6
+# --no-noise: a coefficient variance below this fraction of its molecule's largest is zero up to roundoff
+# (the coefficient lies outside the model's span; some raw ones are exactly 0).
+SPAN_RTOL = 1e-12
 
 PANELS = ('Per molecule', 'Per Löwdin coefficient', 'Per raw coefficient')
 
@@ -112,7 +123,8 @@ def relative_deviation(a, b):
     return abs(a - b)/abs(b)
 
 
-def molecule_terms(o, p, prediction, averages, atoms, positions, imol, marginals, sigma_rho2, trace):
+def molecule_terms(o, p, prediction, averages, atoms, positions, imol, marginals, sigma_rho2, trace, *,
+                   noise=True):
     """One molecule's density error at the three granularities, with its law and consistency checks.
 
     Args:
@@ -128,6 +140,8 @@ def molecule_terms(o, p, prediction, averages, atoms, positions, imol, marginals
             from variance.py.
         sigma_rho2 (float): sigma_rho^2 = sigma_p^2 lambda.
         trace (pd.Series): Its row of variance.py's table (var_absolute, var_noise).
+        noise (bool): Whether the law includes the noise sigma_rho^2 M^-1 (False: --no-noise). The
+            consistency checks use sigma_rho2 either way.
 
     Returns:
         MoleculeTerms: The error, its pieces and their predicted variances.
@@ -152,10 +166,18 @@ def molecule_terms(o, p, prediction, averages, atoms, positions, imol, marginals
     deviation = max(relative_deviation(spectrum.sum(), trace['var_absolute']),
                     relative_deviation(sigma_rho2*residual.size, trace['var_noise']),
                     relative_deviation(eps, float(residual @ metric @ residual)))
-    weights = spectrum + sigma_rho2
+    added = sigma_rho2 if noise else 0.0
+    # Without the noise, eigenvalues of G at roundoff level can come out slightly negative: a weight is >= 0.
+    weights = spectrum + added if noise else np.clip(spectrum, 0.0, None)
     pit, score, tail, imhof_err, warned = weighted_chi2_pit(eps, weights)
-    return MoleculeTerms(eps, 2.0*float(weights @ weights), pit, score, tail, lowdin, var_lowdin + sigma_rho2,
-                         residual, var_coeff + sigma_rho2*minv_diag, imhof_err, warned, deviation)
+    var_lowdin, var_coeff = var_lowdin + added, var_coeff + added*minv_diag
+    if not noise:
+        # Without the noise, a coefficient outside the model's span has no variance: its law is a point
+        # mass with no PIT, so it leaves the two coefficient panels (it stays in eps).
+        on_l, on_c = (v > SPAN_RTOL*v.max() for v in (var_lowdin, var_coeff))
+        lowdin, var_lowdin, residual, var_coeff = lowdin[on_l], var_lowdin[on_l], residual[on_c], var_coeff[on_c]
+    return MoleculeTerms(eps, 2.0*float(weights @ weights), pit, score, tail, lowdin, var_lowdin,
+                         residual, var_coeff, imhof_err, warned, deviation)
 
 
 def report_reliability(diagrams):
@@ -225,7 +247,14 @@ def report(subset, frac, curves, diagrams, shapes, eps, predicted, imhof_errs, n
 
 
 def main():  # noqa: D103
-    args, o, p = get_settings(return_args=['training'])
+    args, o, p = get_settings(return_args=['training', 'no_noise'])
+    noise = not args.no_noise
+    tag = '' if noise else '_nonoise'
+
+    def out(pattern, ext, **fmt):
+        """An output path, with the _nonoise tag before the extension under --no-noise."""
+        path = pattern.format(ext=ext, **fmt)
+        return path if noise else f'{path[:-len(ext) - 1]}{tag}.{ext}'
     if not o.is_gpr:
         msg = ('calibration.py tests the predictive law that variance.py computes, so it needs '
                'regression_model = gpr_DTC or gpr_PITC')
@@ -249,12 +278,17 @@ def main():  # noqa: D103
                    f'{p.var_calibration.format(subset=subset, train_frac=frac)} -- re-run variance.py')
             raise RuntimeError(msg)
         terms = [molecule_terms(o, p, prediction, averages, atomic_numbers[imol], positions[imol], imol,
-                                marginals[imol], sigma_rho2, traces.loc[imol])
+                                marginals[imol], sigma_rho2, traces.loc[imol], noise=noise)
                  for imol, prediction in tqdm(zip(molecules, predictions, strict=True), total=len(molecules))]
         eps = np.array([t.eps for t in terms])
         lowdin, var_lowdin, residual, var_raw = (np.concatenate([getattr(t, key) for t in terms])
                                                  for key in ('lowdin', 'var_lowdin', 'residual', 'var_raw'))
-        predicted = (traces.loc[molecules, 'var_absolute'] + traces.loc[molecules, 'var_noise']).to_numpy()
+        predicted = (traces.loc[molecules, 'var_absolute'] + (traces.loc[molecules, 'var_noise'] if noise else 0.0)).to_numpy()
+        if not noise:
+            total = sum(marginals[imol][1].size for imol in molecules)
+            logger.info(f'--no-noise: {total - lowdin.size} Löwdin and {total - residual.size} raw coefficients of '
+                        f'{total} have no variance without the noise (below {SPAN_RTOL:g} of the largest in their molecule'
+                        ') and leave the coefficient panels')
 
         curves = [summarise(PANELS[0], [t.pit for t in terms], one_sided=True),
                   summarise(PANELS[1], gaussian_pit(lowdin, var_lowdin), one_sided=False),
@@ -268,15 +302,16 @@ def main():  # noqa: D103
         cell = (f'{o.regression_model}, M = {o.M}, regularisation = {o.reg_tag}, '
                 f'prior_scale = {o.sigma_p2 if o.sigma_p2 is not None else "fit"}, '
                 + (f'prior_variance = {o.prior_variance}, ' if o.per_channel else '')
+                + ('law without the noise sigma_rho^2 M^-1, ' if not noise else '')
                 + f'train_frac = {frac}, '
                 f'{subset} set ({len(molecules)} molecules); config {args.config}. ')
-        outputs = [p.calibration_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
+        outputs = [out(p.calibration_plot, ext, subset=subset, train_frac=frac) for ext in ('pdf', 'png')]
         plot_calibration(curves, outputs, title=f'Calibration curves, {o.regression_model}',
                          description=cell + '; '.join(f'{c.label}: {c.regime}, area {c.area:.4f}' for c in curves))
-        rel_outputs = [p.reliability_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
+        rel_outputs = [out(p.reliability_plot, ext, subset=subset, train_frac=frac) for ext in ('pdf', 'png')]
         plot_reliability(diagrams, rel_outputs, title=f'Reliability diagrams, {o.regression_model}',
                          description=cell + '; '.join(f'{d.label}: {d.regime}, ENCE {d.ence:.4f}' for d in diagrams))
-        relv_outputs = [p.reliability_vshare_plot.format(subset=subset, train_frac=frac, ext=ext) for ext in ('pdf', 'png')]
+        relv_outputs = [out(p.reliability_vshare_plot, ext, subset=subset, train_frac=frac) for ext in ('pdf', 'png')]
         plot_reliability(diagrams_v, relv_outputs,
                          title=f'Reliability diagrams over bins of equal summed variance, {o.regression_model}',
                          description=cell + '; '.join(f'{d.label}: {d.regime}, ENCE {d.ence:.4f}' for d in diagrams_v))
@@ -289,7 +324,7 @@ def main():  # noqa: D103
         report(subset, frac, curves, diagrams + diagrams_v, shapes, eps, predicted,
                np.array([t.imhof_err for t in terms]), sum(t.warned for t in terms), max(t.deviation for t in terms),
                outputs + rel_outputs + relv_outputs)
-        write_summary(p.calibration_plot.format(subset=subset, train_frac=frac, ext='summary.json'),
+        write_summary(out(p.calibration_plot, 'summary.json' if noise else 'json', subset=subset, train_frac=frac),
                       o, args, subset, frac, curves, diagrams, shapes, eps, predicted, diagrams_vshare=diagrams_v)
 
 
