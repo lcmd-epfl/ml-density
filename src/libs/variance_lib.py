@@ -18,6 +18,7 @@ from libs.kernels_lib import kernel_block_to_dense_rect, kernel_block_to_dense_s
 from libs.tmap import merge_ref_ps
 from libs.functions import make_pyscf_mol, make_dummy_mol
 from libs.config_utils import GPR_DTC
+from libs.half_factor import solve_lower
 from libs import dtc_lib, pitc_lib
 from libs.timing import StepTimer
 
@@ -195,8 +196,8 @@ def query_kernel_blocks(basis, atoms_star, mol_idx, ref_elem, l_factor, l_mm, pa
         atoms_star (np.ndarray[int]): Atomic numbers of the query molecule.
         mol_idx (int): Dataset index of the query molecule.
         ref_elem (np.ndarray[int]): Reference-environment atomic numbers.
-        l_factor (np.ndarray): Persisted lower Cholesky factor from regression.py (nao_ref,
-            nao_ref): of A for gpr_DTC, of Sigma_M for gpr_PITC.
+        l_factor (.half_factor.HalfFactor | np.ndarray): Persisted lower Cholesky factor from
+            regression.py (nao_ref, nao_ref): of A for gpr_DTC, of Sigma_M for gpr_PITC.
         l_mm (np.ndarray): Lower Cholesky factor of the jittered K_RR, from gp_common.kmm_cholesky.
         path_kern (str): Template path to K_{query,R} kernel files.
         path_ps (str): Template path to the query molecule's own power spectrum.
@@ -213,7 +214,7 @@ def query_kernel_blocks(basis, atoms_star, mol_idx, ref_elem, l_factor, l_mm, pa
     with timer.step('sigma: triangular solve vs L_MM (Nystrom Q_**)'):
         u = spl.solve_triangular(l_mm, kmat_star.T, lower=True)      # U^T U = Q_**
     with timer.step('sigma: triangular solve vs L (posterior term)'):
-        v = spl.solve_triangular(l_factor, kmat_star.T, lower=True)  # V^T V = K_*R (L L^T)^-1 K_R*
+        v = solve_lower(l_factor, kmat_star.T)  # V^T V = K_*R (L L^T)^-1 K_R*
     return kself_star, u, v
 
 
@@ -276,7 +277,8 @@ def compute_molecule_sigma(model, basis, atoms_star, mol_idx, ref_elem, l_factor
         atoms_star (np.ndarray[int]): Atomic numbers of the query molecule.
         mol_idx (int): Dataset index of the query molecule.
         ref_elem (np.ndarray[int]): Reference-environment atomic numbers.
-        l_factor (np.ndarray): Persisted lower Cholesky factor from regression.py.
+        l_factor (.half_factor.HalfFactor | np.ndarray): Persisted lower Cholesky factor from
+            regression.py.
         l_mm (np.ndarray): Lower Cholesky factor of the jittered K_RR.
         path_kern (str): Template path to K_{query,R} kernel files.
         path_ps (str): Template path to the query molecule's own power spectrum.

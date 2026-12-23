@@ -117,7 +117,7 @@ scale be determined *after* the solve, from quantities the solve already produce
 
 **What DTC adds over SA-GPR**, all of it after the assembly:
 
-1. the Cholesky factor $\mathbf{L}$ of $\mathbf{A}$, persisted for `variance.py`;
+1. the Cholesky factor $\mathbf{L}$ of $\mathbf{A}$, persisted for `variance.py` (its lower half only, `libs/half_factor.py`);
 
 2. the prior scale by type-II maximum likelihood (`dtc_lib.fit_prior_scale`). Eq. 25 maximizes the
    marginal likelihood in closed form and Woodbury reduces it to quantities already on disk:

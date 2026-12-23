@@ -21,6 +21,7 @@ from libs.functions import Basis, Subset, make_pyscf_mol
 from libs.tmap import tmap_add
 from libs.logger_setup import setup_logger
 from libs.gp_common import kmm_cholesky
+from libs.half_factor import load_factor
 from libs.variance_lib import compute_molecule_sigma, prior_scale, dtc_lambda
 from libs.channel_prior import load_channel_prior
 
@@ -658,7 +659,7 @@ def main():  # noqa: D103
     if args.std:
         inputs.ref_elements = pd.read_csv(p.reference_environments)['q'].to_numpy()
         inputs.ref_basis = Basis(o.basisname, elements=inputs.ref_elements)
-        inputs.l_factor = np.load(p.cholesky.format(train_frac=frac))
+        inputs.l_factor = load_factor(p.cholesky.format(train_frac=frac))
         _, inputs.l_mm = kmm_cholesky(inputs.ref_basis, inputs.ref_elements, metatensor.load(p.kernel_mm), o.jit)
         load_hyperparameters(o, p, frac, inputs)
     pred_tensors = None

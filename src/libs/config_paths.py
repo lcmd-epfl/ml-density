@@ -255,7 +255,8 @@ def read_config(config_path=defaults.config, *, print_help=False):
         # ml_terms is written next to the Gram matrix / target vector, so it follows their naming
         # (no reg suffix); sigma_p2 is written next to the weights, so it follows theirs.
         # The Cholesky factor is of a model-dependent matrix -- Sigma_M for gpr_PITC, the SA-GPR
-        # matrix A for gpr_DTC -- so the model is part of its name.
+        # matrix A for gpr_DTC -- so the model is part of its name. Only its lower half is stored:
+        # read it with libs/half_factor.py, not with np.load.
         paths.ml_terms                = f'{p['_mltermsfilebase']}_M{o.M}_trainfrac{{train_frac}}.txt'
         paths.sigma_p2                = f'{p['_weightsfilebase']}_sigma_p2_M{o.M}_trainfrac{{train_frac}}_reg{o.reg_tag}{pv}.txt'
         # Written by prior_scale.py, not regression.py: Eq. 37 needs the predictive means, so it can

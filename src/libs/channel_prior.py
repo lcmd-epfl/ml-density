@@ -33,6 +33,7 @@ import scipy.linalg as spl
 from ase.data import chemical_symbols
 from libs.config_utils import PRIOR_PER_ZLN
 from libs.gp_common import robust_cholesky
+from libs.half_factor import solve_lower
 from libs.variance_lib import query_kernel_rect, query_self_kernel, compute_coulomb_metric, metric_sqrt
 from libs.timing import StepTimer
 
@@ -645,7 +646,7 @@ class HeldOutMoments:
         """The hyperparameter-dependent moments at the model whose A_W factor is `l_factor`.
 
         Args:
-            l_factor (np.ndarray): Lower Cholesky factor of A_W.
+            l_factor (.half_factor.HalfFactor | np.ndarray): Lower Cholesky factor of A_W.
             mean_of (Callable[[int, np.ndarray, np.ndarray], np.ndarray]): mean_of(imol, atoms, kmat)
                 returns the predictive mean of a molecule (with the averages), GPR AO order, given
                 its dense K_*R.
@@ -661,7 +662,7 @@ class HeldOutMoments:
             with self.timer.step('held-out: whitened residual'):
                 z = mol.h @ (mol.target - mean_of(mol.imol, mol.atoms, kmat))
             with self.timer.step('held-out: triangular solve vs L (pi)'):
-                vh = spl.solve_triangular(l_factor, kmat.T, lower=True) @ mol.h
+                vh = solve_lower(l_factor, kmat.T) @ mol.h
             eps.append(float(z @ z))
             e.append(np.bincount(mol.ao_ch, z*z, minlength=nch))
             pi.append(np.bincount(mol.ao_ch, np.einsum('pk,pk->k', vh, vh), minlength=nch))

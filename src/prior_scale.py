@@ -48,6 +48,7 @@ from libs.config import get_settings
 from libs.config_utils import GPR_DTC, GPR_MODELS
 from libs.functions import Basis, Subset, get_dataset_paths, make_dummy_mol
 from libs.gp_common import kmm_cholesky, calibration_scale, whitened_quadratic_form
+from libs.half_factor import load_factor
 from libs import dtc_lib, pitc_lib
 from libs.variance_lib import (query_kernel_blocks, molecule_variance_trace, compute_coulomb_metric,
                                dtc_lambda, coeff_path_formatter, load_predicted_coeffs, validation_molecules)
@@ -123,7 +124,7 @@ def molecule_terms(o, p, basis, ref_elements, l_factor, l_mm, dataset_paths, c_f
         p (types.SimpleNamespace): Paths namespace.
         basis (.functions.Basis): Basis used for AO indexing.
         ref_elements (np.ndarray[int]): Reference-environment atomic numbers.
-        l_factor (np.ndarray): Lower Cholesky factor of A, from regression.py.
+        l_factor (.half_factor.HalfFactor | np.ndarray): Lower Cholesky factor of A, from regression.py.
         l_mm (np.ndarray): Lower Cholesky factor of the jittered K_RR.
         dataset_paths (types.SimpleNamespace): Kernel/power-spectrum paths for this subset.
         c_fmter (Callable[..., str]): Formatter for prediction.py's coefficient files.
@@ -264,7 +265,7 @@ def calibrate_per_channel(args, o, p, basis, ref_elements, dataset_paths, atomic
         source = (p.channel_prior_ml if o.fit_reg else p.channel_prior).format(train_frac=frac)
         prior = load_channel_prior(source, source='regression.py')
         with timer.step('setup: load Cholesky factor L (once per fraction)'):
-            l_factor = np.load(p.cholesky.format(train_frac=frac))
+            l_factor = load_factor(p.cholesky.format(train_frac=frac))
         c_fmter = coeff_path_formatter(args, o, p, frac)
         moments = held_out.evaluate(l_factor, partial(exported_mean, c_fmter, o))
         del l_factor
@@ -339,7 +340,7 @@ def main():  # noqa: D103
     nprofiled = 0
     for frac in o.fracs:
         with timer.step('setup: load Cholesky factor L (once per fraction)'):
-            l_factor = np.load(p.cholesky.format(train_frac=frac))
+            l_factor = load_factor(p.cholesky.format(train_frac=frac))
         # sigma_rho^2/sigma_p^2 either way: DTC carries it explicitly in Eq. 22, gpr_PITC hides it
         # in Lambda_i = D_i + eta*M_i^-1, but it is the same ratio and the same o.reg. dtc_lambda
         # returns o.reg whenever the fit is off, which for gpr_PITC it always is.

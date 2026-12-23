@@ -14,6 +14,7 @@ from libs.config import get_settings
 from libs.config_utils import GPR_DTC, GPR_PITC
 from libs.functions import Basis, Subset, get_dataset_paths
 from libs.gp_common import kmm_cholesky, robust_cholesky
+from libs.half_factor import save_factor
 from libs.variance_lib import validation_molecules
 from libs import dtc_lib, pitc_lib, channel_prior
 from libs.logger_setup import setup_logger
@@ -52,7 +53,7 @@ def main():  # noqa: D103
         if used_jit!=jit:
             logger.warning(f'{o.regression_model} system needed relative jitter {used_jit} (bigger than {jit}) to be positive definite')
         x = spl.cho_solve((L, True), target_vec)
-        np.save(p.cholesky.format(train_frac=frac), L)
+        save_factor(p.cholesky.format(train_frac=frac), L)
 
         quad, n_ao = np.loadtxt(p.ml_terms.format(train_frac=frac))
         # Always evaluated, even when the config pins sigma_p^2: it costs one inner product on top
@@ -379,7 +380,7 @@ def save_channel_gpr(o, p, basis, ref_elements, frac, mat, target_vec, quad, n_a
     if used_jit > 0.0:
         logger.warning(f'{o.regression_model} system needed relative jitter {used_jit} to be positive definite')
     x = spl.cho_solve((l_factor, True), target_vec)
-    np.save(p.cholesky.format(train_frac=frac), l_factor)
+    save_factor(p.cholesky.format(train_frac=frac), l_factor)
     # The weights are the plain solve, as in every global-prior cell; Eq. 12 needs t^T A^-1 t more
     # accurately than that solve gives it (channel_prior.refined_quadratic). Eq. 26 at lambda = 1 is
     # Eq. 12, (quad - t^T A^-1 t)/N_T, with the same positivity check.

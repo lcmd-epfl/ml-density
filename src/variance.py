@@ -24,6 +24,7 @@ from libs.config import get_settings
 from libs.config_utils import GPR_DTC
 from libs.functions import Basis, Subset, get_dataset_paths, remove_averages
 from libs.gp_common import kmm_cholesky
+from libs.half_factor import load_factor
 from libs.tmap import tmap2averages
 from libs.variance_lib import (compute_molecule_sigma, molecule_variance_trace, compute_coulomb_metric,
                                density_self_repulsion, prior_scale, dtc_lambda,
@@ -96,7 +97,7 @@ def main():  # noqa: D103
     nprofiled = 0
     for frac in frac_list:
         with timer.step('setup: load Cholesky factor L (once per fraction)'):
-            l_factor = np.load(p.cholesky.format(train_frac=frac))
+            l_factor = load_factor(p.cholesky.format(train_frac=frac))
         # Per fraction, not once: under `regularisation = fit` / `prior_scale = fit` each
         # fraction has its own value.
         sigma_p2, lam, sigma_rho2, prior = hyperparameters(o, p, frac)
