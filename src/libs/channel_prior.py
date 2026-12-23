@@ -29,11 +29,10 @@ import logging
 from typing import NamedTuple
 import numpy as np
 import pandas as pd
-import scipy.linalg as spl
 from ase.data import chemical_symbols
 from libs.config_utils import PRIOR_PER_ZLN
 from libs.gp_common import robust_cholesky
-from libs.half_factor import solve_lower
+from libs.half_matrix import solve_lower
 from libs.variance_lib import query_kernel_rect, query_self_kernel, compute_coulomb_metric, metric_sqrt
 from libs.timing import StepTimer
 
@@ -140,8 +139,7 @@ class ChannelKernel:
 
     K_RR is the (Z, l) kernel copied on each radial function n with nothing between them (the
     kron(eye) structure), so the channel-(Z, l, n) block is that kernel at the AO offset of n. Only
-    the pairs iref1 >= iref2 are kept, which is all regression.add_kernel uses: the upper triangle
-    is never read by the Cholesky factorization.
+    the pairs iref1 >= iref2 are kept: the system matrix is stored as its lower half.
     """
 
     def __init__(self, k_mm, idx, nmax, channels):
@@ -165,21 +163,6 @@ class ChannelKernel:
                 values=np.ascontiguousarray(kblock.values[lower, :, :, 0]), msize=2*l+1,
                 channels=[channels.index[q, l, n] for n in range(int(nmax[q][l]))]))
 
-    def _positions(self, blk, n):
-        """Row and column indices of the block entries of radial function n, broadcastable.
-
-        Args:
-            blk (_KernelBlock): The block.
-            n (int): Radial function.
-
-        Returns:
-            tuple[np.ndarray, np.ndarray]: Shapes (npairs, m, 1) and (npairs, 1, m).
-        """
-        m = np.arange(blk.msize)
-        offset = n*blk.msize
-        return ((blk.rows + offset)[:, None, None] + m[None, :, None],
-                (blk.cols + offset)[:, None, None] + m[None, None, :])
-
     def add(self, mat, scales):
         """Add sum_c scales[c] K_RR^(c) to `mat` in place.
 
@@ -187,15 +170,15 @@ class ChannelKernel:
         regression.add_kernel, so equal scales reproduce its result bit for bit.
 
         Args:
-            mat (np.ndarray): (P, P) matrix, lower triangle (and whole diagonal blocks) updated.
+            mat (.half_matrix.HalfMatrix): (P, P) matrix.
             scales (np.ndarray): (nchannels,) coefficient of each channel block.
         """
         for blk in self.blocks:
             for n, c in enumerate(blk.channels):
                 if not scales[c]:
                     continue
-                rows, cols = self._positions(blk, n)
-                mat[rows, cols] += scales[c] * blk.values
+                offset = n*blk.msize
+                mat.add_blocks(blk.rows + offset, blk.cols + offset, blk.values, scales[c])
 
     def quad_forms(self, x):
         """x_c^T K_c x_c for every channel c.
@@ -217,10 +200,10 @@ class ChannelKernel:
         return out
 
     def traces(self, ainv):
-        """Tr[(A^-1)_cc K_c] for every channel c, from the lower triangle of A^-1 only.
+        """Tr[(A^-1)_cc K_c] for every channel c.
 
         Args:
-            ainv (np.ndarray): (P, P) matrix whose lower triangle holds A^-1 (cholesky_inverse).
+            ainv (.half_matrix.HalfMatrix): (P, P) matrix A^-1.
 
         Returns:
             np.ndarray: (nchannels,) traces.
@@ -228,39 +211,10 @@ class ChannelKernel:
         out = np.zeros(self.nchannels)
         for blk in self.blocks:
             for n, c in enumerate(blk.channels):
-                rows, cols = self._positions(blk, n)
-                # Off-diagonal pairs lie entirely in the lower triangle (iref1 > iref2 puts every row
-                # after every column); the diagonal pairs straddle it, so read them symmetrically.
-                entries = ainv[np.maximum(rows, cols), np.minimum(rows, cols)]
+                offset = n*blk.msize
+                entries = ainv.blocks(blk.rows + offset, blk.cols + offset, blk.msize)
                 out[c] += np.einsum('p,pab,pab->', blk.weight, entries, blk.values)
         return out
-
-
-def cholesky_inverse(l_factor):
-    """Overwrite a lower Cholesky factor of A with the lower triangle of A^-1.
-
-    LAPACK dpotri works in place on the Fortran-ordered factor scipy.linalg.cholesky returns, so the
-    inverse costs no memory beyond the factor itself -- at n_R = 1024 that is the difference between
-    two and three 28 GiB matrices.
-
-    Args:
-        l_factor (np.ndarray): Lower Cholesky factor of A. **Overwritten**.
-
-    Returns:
-        np.ndarray: The same memory, its lower triangle now holding A^-1.
-
-    Raises:
-        RuntimeError: dpotri failed.
-    """
-    lower = l_factor.flags.f_contiguous
-    inv, info = spl.lapack.dpotri(l_factor if lower else l_factor.T, lower=int(lower), overwrite_c=1)
-    if info != 0:
-        msg = f'dpotri failed (info = {info}) while inverting the Cholesky factor of A_W'
-        raise RuntimeError(msg)
-    if not np.shares_memory(inv, l_factor):
-        logger.warning('dpotri copied the Cholesky factor instead of overwriting it: one more P x P '
-                       'matrix is held during the gradient evaluation')
-    return inv if lower else inv.T
 
 
 class _RidgeScore:
@@ -309,9 +263,9 @@ class _RidgeScore:
                    'assembly or the solve lost precision (see dtc_lib.fit_prior_scale)')
             raise RuntimeError(msg)
         sigma_rho2 = bracket / self.n_ao
-        score = self.n_ao*np.log(sigma_rho2) - channels.n_ref @ np.log(lam) + 2.0*np.sum(np.log(np.diag(l_factor)))
+        score = self.n_ao*np.log(sigma_rho2) - channels.n_ref @ np.log(lam) + 2.0*np.sum(np.log(l_factor.diagonal()))
         quads = self.kernel.quad_forms(x)
-        traces = self.kernel.traces(cholesky_inverse(l_factor))
+        traces = self.kernel.traces(l_factor.inverse())
         del l_factor
         gc.collect()
         grad = np.bincount(channels.group, lam*(quads/sigma_rho2 + traces) - channels.n_ref,
@@ -343,10 +297,10 @@ class _RidgeScore:
 
 
 def _lower_matvec(mat, x):
-    """A x in extended precision (np.longdouble), from the lower triangle of the symmetric A alone.
+    """A x in extended precision (np.longdouble).
 
     Args:
-        mat (np.ndarray): (P, P) matrix whose lower triangle holds A; the upper one is not read.
+        mat (.half_matrix.HalfMatrix): The symmetric (P, P) matrix A.
         x (np.ndarray): (P,) vector.
 
     Returns:
@@ -356,8 +310,7 @@ def _lower_matvec(mat, x):
     y = np.zeros(len(x), dtype=np.longdouble)
     for i0 in range(0, len(x), MATVEC_BLOCK):
         i1 = min(i0 + MATVEC_BLOCK, len(x))
-        rows = mat[i0:i1, :i1].astype(np.longdouble)
-        rows[:, i0:i1] = np.tril(rows[:, i0:i1])
+        rows = mat.rows(i0, i1, np.longdouble)
         y[i0:i1] += rows @ xl[:i1]
         rows[:, i0:i1] = np.tril(rows[:, i0:i1], -1)
         y[:i1] += rows.T @ xl[i0:i1]
@@ -377,15 +330,15 @@ def refined_quadratic(l_factor, mat, target):
     entries of A (~1e-7, i.e. ~0.03 nats), and the noise of the gradient from 0.1 to 0.003.
 
     Args:
-        l_factor (np.ndarray): Lower Cholesky factor of A.
-        mat (np.ndarray): (P, P) matrix whose lower triangle holds A.
+        l_factor (.half_matrix.HalfFactor): Lower Cholesky factor of A.
+        mat (.half_matrix.HalfMatrix): The (P, P) matrix A.
         target (np.ndarray): (P,) right-hand side t.
 
     Returns:
         tuple[np.ndarray, float]: The refined x and t^T A^-1 t.
     """
-    x = spl.cho_solve((l_factor, True), target)
-    x += spl.cho_solve((l_factor, True), (target.astype(np.longdouble) - _lower_matvec(mat, x)).astype(float))
+    x = l_factor.solve(target)
+    x += l_factor.solve((target.astype(np.longdouble) - _lower_matvec(mat, x)).astype(float))
     xl = x.astype(np.longdouble)
     return x, float(2.0*(target.astype(np.longdouble) @ xl) - xl @ _lower_matvec(mat, x))
 
@@ -415,7 +368,7 @@ def fit_channel_ridges(mat, kernel, channels, target, quad, n_ao, lam0, bounds=R
     reproducible to ~1e-3, so the sweeps run until its projected maximum falls below RIDGE_GTOL.
 
     Args:
-        mat (np.ndarray): On entry the (P, P) lower triangle of the Gram matrix with the jitter on its
+        mat (.half_matrix.HalfMatrix): On entry the (P, P) Gram matrix with the jitter on its
             diagonal, i.e. A_W at zero ridges. **Overwritten**: on exit it holds A_W at the last
             ridges evaluated, so the caller rebuilds the system at the returned ridges.
         kernel (ChannelKernel): K_RR by channel.
@@ -590,7 +543,7 @@ class HeldOutMoments:
             basis (.functions.Basis): Basis of the reference elements.
             ref_elements (np.ndarray[int]): Atomic number of each reference environment.
             channels (Channels): Channel bookkeeping.
-            l_mm (np.ndarray): Lower Cholesky factor of the jittered K_RR (gp_common.kmm_cholesky).
+            l_mm (.half_matrix.HalfFactor | np.ndarray): Lower Cholesky factor of the jittered K_RR.
             molecules (np.ndarray[int]): Dataset indices of the validation molecules.
             atomic_numbers (list[np.ndarray]): Atomic numbers of every dataset molecule.
             positions (list[np.ndarray]): Coordinates of every dataset molecule.
@@ -611,7 +564,7 @@ class HeldOutMoments:
             kmat = query_kernel_rect(basis, atoms, imol, ref_elements, dataset_paths.kernel, self.timer)
             kself = query_self_kernel(basis, atoms, imol, dataset_paths.power, self.timer)
             with self.timer.step('held-out: Nystrom residual R = K_** - Q_**'):
-                u = spl.solve_triangular(l_mm, kmat.T, lower=True)
+                u = solve_lower(l_mm, kmat.T)
                 residual = kself - u.T @ u
             del kmat, u
             ao_ch = channels.ao_channels(basis, atoms)
@@ -646,7 +599,7 @@ class HeldOutMoments:
         """The hyperparameter-dependent moments at the model whose A_W factor is `l_factor`.
 
         Args:
-            l_factor (.half_factor.HalfFactor | np.ndarray): Lower Cholesky factor of A_W.
+            l_factor (.half_matrix.HalfFactor | np.ndarray): Lower Cholesky factor of A_W.
             mean_of (Callable[[int, np.ndarray, np.ndarray], np.ndarray]): mean_of(imol, atoms, kmat)
                 returns the predictive mean of a molecule (with the averages), GPR AO order, given
                 its dense K_*R.

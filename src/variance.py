@@ -24,7 +24,7 @@ from libs.config import get_settings
 from libs.config_utils import GPR_DTC
 from libs.functions import Basis, Subset, get_dataset_paths, remove_averages
 from libs.gp_common import kmm_cholesky
-from libs.half_factor import load_factor
+from libs.half_matrix import load_factor
 from libs.tmap import tmap2averages
 from libs.variance_lib import (compute_molecule_sigma, molecule_variance_trace, compute_coulomb_metric,
                                density_self_repulsion, prior_scale, dtc_lambda,

@@ -48,7 +48,7 @@ from libs.config import get_settings
 from libs.config_utils import GPR_DTC, GPR_MODELS
 from libs.functions import Basis, Subset, get_dataset_paths, make_dummy_mol
 from libs.gp_common import kmm_cholesky, calibration_scale, whitened_quadratic_form
-from libs.half_factor import load_factor
+from libs.half_matrix import load_factor
 from libs import dtc_lib, pitc_lib
 from libs.variance_lib import (query_kernel_blocks, molecule_variance_trace, compute_coulomb_metric,
                                dtc_lambda, coeff_path_formatter, load_predicted_coeffs, validation_molecules)
@@ -124,7 +124,7 @@ def molecule_terms(o, p, basis, ref_elements, l_factor, l_mm, dataset_paths, c_f
         p (types.SimpleNamespace): Paths namespace.
         basis (.functions.Basis): Basis used for AO indexing.
         ref_elements (np.ndarray[int]): Reference-environment atomic numbers.
-        l_factor (.half_factor.HalfFactor | np.ndarray): Lower Cholesky factor of A, from regression.py.
+        l_factor (.half_matrix.HalfFactor | np.ndarray): Lower Cholesky factor of A, from regression.py.
         l_mm (np.ndarray): Lower Cholesky factor of the jittered K_RR.
         dataset_paths (types.SimpleNamespace): Kernel/power-spectrum paths for this subset.
         c_fmter (Callable[..., str]): Formatter for prediction.py's coefficient files.

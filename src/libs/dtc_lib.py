@@ -177,15 +177,13 @@ def fit_regularisation(mat, add_k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngr
     lambda = 1.9e-3, where the baselined MAE is 9.2% against 131% at lambda = 1e-6.
 
     Args:
-        mat (np.ndarray): On entry the (P, P) lower triangle of the Gram matrix with the jitter
+        mat (.half_matrix.HalfMatrix): On entry the (P, P) Gram matrix with the jitter
             already on its diagonal, i.e. A(lambda=0). **Overwritten**: on exit it holds A at the
             last lambda evaluated, which is not necessarily the one returned, so the caller must
             rebuild the system matrix at the returned lambda before factorizing it for good.
-        add_k_mm (Callable[[np.ndarray, float], None]): `add_k_mm(mat, alpha)` adds alpha times
-            the unjittered K_RR to the lower triangle of `mat` in place. A callable rather than a
-            dense K_RR, which would be a third (P, P) matrix beside `mat` and the Cholesky factor:
-            at M = 2048 that is 3 x 109 GiB, at the edge of a 383 GB node, where job 1080417 spent
-            three days in kernel memory reclaim for one lambda. K_RR is block-sparse (one block per
+        add_k_mm (Callable[[.half_matrix.HalfMatrix, float], None]): `add_k_mm(mat, alpha)` adds alpha
+            times the unjittered K_RR to `mat` in place. A callable rather than a dense K_RR, which
+            at M = 2048 would be 109 GiB beside the 55 of `mat` and the 55 of the Cholesky factor. K_RR is block-sparse (one block per
             element and l, diagonal in n), so regression.add_kernel adds it from its TensorMap.
         target (np.ndarray): Dense (P,) target vector K_TR^T M_T (c~_T - c_av).
         quad (float): (c~_T - c_av)^T M_T (c~_T - c_av), from p.ml_terms.
@@ -222,14 +220,14 @@ def fit_regularisation(mat, add_k_mm, target, quad, n_ao, bounds=REG_BOUNDS, ngr
         except spl.LinAlgError:
             logger.warning(f'  lambda = {lam:.4e}: A is not positive definite, skipped')
             return np.inf
-        x = spl.cho_solve((l_factor, True), target)
+        x = l_factor.solve(target)
         try:
             sigma_p2 = fit_prior_scale(quad, target @ x, n_ao, lam)
         except RuntimeError as exc:
             logger.warning(f'  lambda = {lam:.4e}: {exc}')
             return np.inf
         score = (n_ao*np.log(sigma_p2) + (n_ao - nao_ref)*np.log(lam)
-                 + 2.0*np.sum(np.log(np.diag(l_factor))))
+                 + 2.0*np.sum(np.log(l_factor.diagonal())))
         penalty = 0.0 if trace_term is None else trace_term/lam
         logger.info(f'  lambda = {lam:.4e}   sigma_p^2 = {sigma_p2:.4e}   '
                     f'-2 log evidence = {score:.8e}'

@@ -13,8 +13,8 @@ from libs.tmap import vector2tmap, tmap2averages
 from libs.config import get_settings
 from libs.config_utils import GPR_DTC, GPR_PITC
 from libs.functions import Basis, Subset, get_dataset_paths
-from libs.gp_common import kmm_cholesky, robust_cholesky
-from libs.half_factor import save_factor
+from libs.gp_common import jitter_scale, robust_cholesky
+from libs.half_matrix import HalfMatrix, save_factor
 from libs.variance_lib import validation_molecules
 from libs import dtc_lib, pitc_lib, channel_prior
 from libs.logger_setup import setup_logger
@@ -29,7 +29,9 @@ def main():  # noqa: D103
     basis = Basis(o.basisname, ref_elements)
     nao_ref = basis.nao_for_mol(ref_elements)
 
-    mat  = np.ndarray((nao_ref,nao_ref))
+    # The GP models hold the system matrix as its lower half; the symmetric-indefinite solver of SA-GPR
+    # needs a square.
+    mat = HalfMatrix.zeros(nao_ref) if o.is_gpr else np.zeros((nao_ref, nao_ref))
 
     logger.debug(f'problem dimensionality = {nao_ref}')
 
@@ -43,7 +45,7 @@ def main():  # noqa: D103
 
         Args:
             frac (float): Training fraction, formatted into every output path.
-            mat (np.ndarray): The system matrix, lower triangle filled. Overwritten.
+            mat (.half_matrix.HalfMatrix): The system matrix.
             target_vec (np.ndarray): The right-hand side.
             lam (float | None): lambda for gpr_DTC, None for gpr_PITC.
             jit (float): Relative jitter robust_cholesky starts from. o.jit for gpr_PITC; 0.0 for
@@ -52,7 +54,7 @@ def main():  # noqa: D103
         L, used_jit = robust_cholesky(mat, jit)
         if used_jit!=jit:
             logger.warning(f'{o.regression_model} system needed relative jitter {used_jit} (bigger than {jit}) to be positive definite')
-        x = spl.cho_solve((L, True), target_vec)
+        x = L.solve(target_vec)
         save_factor(p.cholesky.format(train_frac=frac), L)
 
         quad, n_ao = np.loadtxt(p.ml_terms.format(train_frac=frac))
@@ -78,19 +80,15 @@ def main():  # noqa: D103
 
         metatensor.save(p.weights.format(train_frac=frac), vector2tmap(ref_elements, basis.llist, x))
 
+    k_MM = metatensor.load(p.kernel_mm)
+    idx = basis.sparse_indices(ref_elements)
     if o.regression_model==GPR_PITC:
-        k_MM_tmap = metatensor.load(p.kernel_mm)
-        k_mm_dense, _ = kmm_cholesky(basis, ref_elements, k_MM_tmap, o.jit)
-
         for frac in o.fracs:
             target_vec = np.loadtxt(p.target_vec.format(train_frac=frac))
-            mat[:] = 0
-            unravel_tril(mat, np.fromfile(p.gram_mat.format(train_frac=frac)), 0.0)
-            mat += k_mm_dense
+            mat.read_packed(p.gram_mat.format(train_frac=frac), 0.0)
+            mat.rect += jittered_kernel(nao_ref, k_MM, idx, basis.nmax, o.jit).rect
             save_gpr(frac, mat, target_vec, lam=None, jit=o.jit)
     else:
-        k_MM = metatensor.load(p.kernel_mm)
-        idx = basis.sparse_indices(ref_elements)
         if o.per_channel:
             regress_per_channel(o, p, basis, ref_elements, idx, k_MM, mat)
             return
@@ -100,7 +98,6 @@ def main():  # noqa: D103
             gram_file = p.gram_mat.format(train_frac=frac)
             reg = (fit_reg(o, p, basis, idx, k_MM, frac, mat, gram_file, target_vec)
                    if o.fit_reg or o.vte_reg else o.reg)
-            mat[:] = 0
             # gpr_DTC solves the same system as SA-GPR, so the two share this call unchanged --
             # including o.jit as an *absolute* diagonal addition, unlike the relative jitter the GP
             # models use elsewhere.
@@ -125,8 +122,8 @@ def fit_reg(o, p, basis, idx, k_MM, frac, mat, gram_file, target_vec):
     so the factorized system is bit-for-bit the one a fixed-eta run would produce.
 
     K_MM is added block by block from its TensorMap (add_kernel, as fill_matrix does), never held
-    dense, so peak memory is the two P x P matrices a fixed-eta run needs: the system matrix and one
-    Cholesky factor.
+    dense, so peak memory is that of a fixed-eta run: the lower halves of the system matrix and of one
+    Cholesky factor, 2 x 18.4 GiB at tz M1024.
 
     Args:
         o (SimpleNamespace): Configured options.
@@ -135,7 +132,7 @@ def fit_reg(o, p, basis, idx, k_MM, frac, mat, gram_file, target_vec):
         idx (np.ndarray): Sparse AO start indices per reference and l.
         k_MM (metatensor.TensorMap): Reference-reference kernel.
         frac (float): Training fraction, formatted into every path.
-        mat (np.ndarray): The (P, P) scratch matrix. Overwritten.
+        mat (.half_matrix.HalfMatrix): The (P, P) scratch matrix. Overwritten.
         gram_file (str): Path to the packed Gram-matrix binary file.
         target_vec (np.ndarray): The right-hand side.
 
@@ -155,11 +152,7 @@ def fit_reg(o, p, basis, idx, k_MM, frac, mat, gram_file, target_vec):
                    'Run src/variational_term.py for this training fraction first.')
             raise RuntimeError(msg)
         trace_term = float(np.loadtxt(path))
-    mat[:] = 0
-    data = np.fromfile(gram_file)
-    unravel_tril(mat, data, o.jit)
-    del data
-    gc.collect()
+    mat.read_packed(gram_file, o.jit)
     bounds = dtc_lib.VTE_BOUNDS if o.vte_reg else dtc_lib.REG_BOUNDS
     reg = dtc_lib.fit_regularisation(mat, lambda m, alpha: add_kernel(m, k_MM, idx, basis.nmax, alpha),
                                      target_vec, quad, n_ao, bounds=bounds, trace_term=trace_term)
@@ -191,7 +184,7 @@ def regress_per_channel(o, p, basis, ref_elements, idx, k_MM, mat):
         ref_elements (np.ndarray[int]): Atomic number of each reference environment.
         idx (np.ndarray): Sparse AO start indices per reference and l.
         k_MM (metatensor.TensorMap): Reference-reference kernel.
-        mat (np.ndarray): The (P, P) scratch matrix. Overwritten.
+        mat (.half_matrix.HalfMatrix): The (P, P) scratch matrix. Overwritten.
     """
     channels = channel_prior.Channels(basis, ref_elements, o.prior_variance)
     kernel = channel_prior.ChannelKernel(k_MM, idx, basis.nmax, channels)
@@ -243,7 +236,7 @@ def heldout_per_channel(o, p, basis, ref_elements, idx, k_MM, kernel, channels, 
         kernel (.channel_prior.ChannelKernel): K_RR by channel.
         channels (.channel_prior.Channels): Channel bookkeeping.
         frac (float): Training fraction, formatted into every path.
-        mat (np.ndarray): The (P, P) scratch matrix. Overwritten.
+        mat (.half_matrix.HalfMatrix): The (P, P) scratch matrix. Overwritten.
         gram_file (str): Path to the packed Gram-matrix binary file.
         target_vec (np.ndarray): The right-hand side.
         quad (float): (c~_T - c_av)^T M_T (c~_T - c_av), from p.ml_terms.
@@ -254,9 +247,9 @@ def heldout_per_channel(o, p, basis, ref_elements, idx, k_MM, kernel, channels, 
     asemols = ase.io.read(dataset_paths.xyz, ':')
     molecules = validation_molecules(Subset(p.train_test_sets), o.cv_nmol)
     logger.info(f'held-out calibration of the s_c on {len(molecules)} test molecules, lambda = {lam}')
-    # Built before `mat` is first written, and with the dense K_RR dropped at once: the static
-    # moments need L_RR, every later step only the factor of A_W, so the two are never held together.
-    l_mm = kmm_cholesky(basis, ref_elements, k_MM, o.jit)[1]
+    # Built before `mat` is first written, and with K_RR dropped at once: the static moments need L_RR,
+    # every later step only the factor of A_W, so the two are never held together.
+    l_mm = jittered_kernel(mat.n, k_MM, idx, basis.nmax, o.jit).cholesky()
     held_out = channel_prior.HeldOutMoments(basis, ref_elements, channels, l_mm, molecules,
                                             [mol.get_atomic_numbers() for mol in asemols],
                                             [mol.get_positions() for mol in asemols],
@@ -269,14 +262,13 @@ def heldout_per_channel(o, p, basis, ref_elements, idx, k_MM, kernel, channels, 
     s = partition = sigma_rho2 = ridges = None
     for iteration in range(channel_prior.HELDOUT_MAXITER + 1):
         if ridges is None:
-            mat[:] = 0   # as main() does: fill_matrix writes only the lower triangle
             fill_matrix(mat, k_MM, gram_file, idx, basis.nmax, o.jit, lam)
         else:
             fill_matrix_channels(mat, kernel, gram_file, o.jit, ridges)
         l_factor, used_jit = robust_cholesky(mat, 0.0)
         if used_jit > 0.0:
             logger.warning(f'A_W needed relative jitter {used_jit} to be positive definite')
-        x = spl.cho_solve((l_factor, True), target_vec)
+        x = l_factor.solve(target_vec)
         moments = held_out.evaluate(l_factor, channel_prior.weights_mean(basis, av_coefs, x))
         del l_factor
         gc.collect()
@@ -344,17 +336,13 @@ def fill_matrix_channels(mat, kernel, gram_file, jitter, ridges):
     """Assemble A_W = G + sum_c lambda_c K_RR^(c), the per-channel counterpart of fill_matrix.
 
     Args:
-        mat (np.ndarray): (P, P) matrix, overwritten with the lower triangle of A_W.
+        mat (.half_matrix.HalfMatrix): (P, P) matrix, overwritten with A_W.
         kernel (.channel_prior.ChannelKernel): K_RR by channel.
         gram_file (str): Path to packed Gram-matrix binary file.
         jitter (float): Diagonal jitter added after unpacking the Gram matrix, as in fill_matrix.
         ridges (np.ndarray): (nchannels,) lambda_c.
     """
-    mat[:] = 0
-    data = np.fromfile(gram_file)
-    unravel_tril(mat, data, jitter)
-    del data
-    gc.collect()
+    mat.read_packed(gram_file, jitter)
     kernel.add(mat, ridges)
 
 
@@ -367,7 +355,7 @@ def save_channel_gpr(o, p, basis, ref_elements, frac, mat, target_vec, quad, n_a
         basis (.functions.Basis): Basis used for AO indexing.
         ref_elements (np.ndarray[int]): Atomic number of each reference environment.
         frac (float): Training fraction, formatted into every path.
-        mat (np.ndarray): A_W, lower triangle filled.
+        mat (.half_matrix.HalfMatrix): A_W.
         target_vec (np.ndarray): The right-hand side.
         quad (float): (c~_T - c_av)^T M_T (c~_T - c_av), from p.ml_terms.
         n_ao (float): N_T, from p.ml_terms.
@@ -379,7 +367,7 @@ def save_channel_gpr(o, p, basis, ref_elements, frac, mat, target_vec, quad, n_a
     l_factor, used_jit = robust_cholesky(mat, 0.0)
     if used_jit > 0.0:
         logger.warning(f'{o.regression_model} system needed relative jitter {used_jit} to be positive definite')
-    x = spl.cho_solve((l_factor, True), target_vec)
+    x = l_factor.solve(target_vec)
     save_factor(p.cholesky.format(train_frac=frac), l_factor)
     # The weights are the plain solve, as in every global-prior cell; Eq. 12 needs t^T A^-1 t more
     # accurately than that solve gives it (channel_prior.refined_quadratic). Eq. 26 at lambda = 1 is
@@ -418,7 +406,8 @@ def fill_matrix(mat, k_MM, gram_file, idx, nmax, jitter, reg):
     """Assemble the regression matrix from the Gram matrix and add regularization.
 
     Args:
-        mat (np.ndarray): Vector representation of the lower triangle of a symmetric matrix.
+        mat (.half_matrix.HalfMatrix | np.ndarray): (P, P) matrix, overwritten; of a square, the lower
+            triangle is filled.
         k_MM (metatensor.TensorMap): Reference-reference kernel.
         gram_file (str): Path to packed Gram-matrix binary file.
         idx (np.ndarray): Sparse AO start indices per reference and l.
@@ -426,10 +415,14 @@ def fill_matrix(mat, k_MM, gram_file, idx, nmax, jitter, reg):
         jitter (float): Diagonal jitter added after unpacking the Gram matrix.
         reg (float): Regularization coefficient scaling kernel blocks.
     """
-    data = np.fromfile(gram_file)
-    unravel_tril(mat, data, jitter)
-    del data
-    gc.collect()
+    if isinstance(mat, HalfMatrix):
+        mat.read_packed(gram_file, jitter)
+    else:
+        mat[:] = 0
+        data = np.fromfile(gram_file)
+        unravel_tril(mat, data, jitter)
+        del data
+        gc.collect()
     add_kernel(mat, k_MM, idx, nmax, reg)
 
 
@@ -439,7 +432,7 @@ def add_kernel(mat, k_MM, idx, nmax, scale):
     Block by block from the TensorMap, diagonal in n: K_MM is never expanded to a dense matrix.
 
     Args:
-        mat (np.ndarray): Updated in place.
+        mat (.half_matrix.HalfMatrix | np.ndarray): Updated in place.
         k_MM (metatensor.TensorMap): Reference-reference kernel.
         idx (np.ndarray): Sparse AO start indices per reference and l.
         nmax (dict[int, np.ndarray]): Radial basis sizes indexed by element and l.
@@ -447,6 +440,14 @@ def add_kernel(mat, k_MM, idx, nmax, scale):
     """
     for (l, q), kblock in k_MM.items():
         msize = 2*l+1
+        if isinstance(mat, HalfMatrix):
+            pairs = np.asarray(kblock.samples.values)
+            lower = pairs[:, 0] >= pairs[:, 1]
+            rows, cols = idx[pairs[lower, 0], l], idx[pairs[lower, 1], l]
+            values = np.ascontiguousarray(kblock.values[lower, :, :, 0])
+            for n in range(nmax[q][l]):
+                mat.add_blocks(rows + n*msize, cols + n*msize, values, scale)
+            continue
         for iiref12, (iref1, iref2) in enumerate(kblock.samples):
             if iref1<iref2:
                 continue
@@ -455,6 +456,25 @@ def add_kernel(mat, k_MM, idx, nmax, scale):
                 i1 = idx[iref1, l] + n*msize
                 i2 = idx[iref2, l] + n*msize
                 mat[i1:i1+msize, i2:i2+msize] += dk
+
+
+def jittered_kernel(n, k_MM, idx, nmax, jit):
+    """The reference-reference kernel with its jitter, as gp_common.kmm_cholesky builds it.
+
+    Args:
+        n (int): Number of reference coefficients P.
+        k_MM (metatensor.TensorMap): Reference-reference kernel.
+        idx (np.ndarray): Sparse AO start indices per reference and l.
+        nmax (dict[int, np.ndarray]): Radial basis sizes indexed by element and l.
+        jit (float): Diagonal jitter relative to the mean diagonal entry of the kernel.
+
+    Returns:
+        .half_matrix.HalfMatrix: K_MM + jitter.
+    """
+    kernel = HalfMatrix.zeros(n)
+    add_kernel(kernel, k_MM, idx, nmax, 1.0)
+    kernel.rect[kernel.diagonal_indices()] += jit * jitter_scale(kernel)
+    return kernel
 
 
 if __name__=='__main__':

@@ -8,6 +8,7 @@ pitc_lib.py never have to import from each other, which would suggest one is der
 import logging
 import numpy as np
 import scipy.linalg as spl
+from libs.half_matrix import HalfMatrix
 from libs.kernels_lib import kernel_block_to_dense_self
 
 logger = logging.getLogger('__main__')
@@ -22,13 +23,13 @@ def jitter_scale(mat):
     positive-definite matrix.
 
     Args:
-        mat (np.ndarray): Symmetric matrix whose diagonal sets the scale.
+        mat (np.ndarray | .half_matrix.HalfMatrix): Symmetric matrix whose diagonal sets the scale.
 
     Returns:
         float: Mean diagonal entry, or 1.0 if that is not a usable positive scale (which would
         make the relative jitter meaningless, so it degrades to an absolute one).
     """
-    scale = float(np.trace(mat)) / mat.shape[0]
+    scale = float(mat.trace()) / mat.shape[0]
     if not np.isfinite(scale) or scale <= 0.0:
         logger.error('jitter_scale: mean diagonal is not positive finite, using 1.0 instead')
         scale = 1.0
@@ -59,33 +60,36 @@ def robust_cholesky(mat, jit, max_tries=10):
     """Cholesky-factorize a symmetric matrix, growing a relative diagonal jitter until it succeeds.
 
     Args:
-        mat (np.ndarray): Symmetric matrix (only the lower triangle contributes; the whole array
-            must be finite), restored on exit.
+        mat (.half_matrix.HalfMatrix | np.ndarray): Symmetric matrix, restored on exit: a system matrix
+            as its lower half, or a small block as a square (only the lower triangle contributes; the
+            whole array must be finite).
         jit (float): Relative diagonal jitter added for numerical stability
         max_tries (int): Maximum number of ×10 escalations of the jitter before giving up.
 
     Returns:
-        tuple[np.ndarray, float]: Lower Cholesky factor, and the *relative* jitter that succeeded.
+        tuple[.half_matrix.HalfFactor | np.ndarray, float]: Lower Cholesky factor, in the form of `mat`,
+        and the *relative* jitter that succeeded.
 
     Raises:
         scipy.linalg.LinAlgError: Still indefinite after max_tries escalations.
     """
-    diag = np.diag_indices_from(mat)
+    half = isinstance(mat, HalfMatrix)
+    entries, diag = (mat.rect, mat.diagonal_indices()) if half else (mat, np.diag_indices_from(mat))
     scale = jitter_scale(mat)
-    saved = mat[diag].copy()
+    saved = entries[diag].copy()
     cur_jit = jit
     try:
         for i in range(max_tries):
-            mat[diag] = saved + cur_jit * scale
+            entries[diag] = saved + cur_jit * scale
             try:
-                return spl.cholesky(mat, lower=True), cur_jit
+                return (mat.cholesky() if half else spl.cholesky(mat, lower=True)), cur_jit
             except spl.LinAlgError:
                 if i == max_tries - 1:
                     raise
                 # A zero starting jitter has nothing to escalate from: step to the roundoff floor.
                 cur_jit = cur_jit * 10 if cur_jit > 0.0 else np.finfo(float).eps
     finally:
-        mat[diag] = saved
+        entries[diag] = saved
 
 
 def calibration_scale(observed, predicted):

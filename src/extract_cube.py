@@ -21,7 +21,7 @@ from libs.functions import Basis, Subset, make_pyscf_mol
 from libs.tmap import tmap_add
 from libs.logger_setup import setup_logger
 from libs.gp_common import kmm_cholesky
-from libs.half_factor import load_factor
+from libs.half_matrix import load_factor
 from libs.variance_lib import compute_molecule_sigma, prior_scale, dtc_lambda
 from libs.channel_prior import load_channel_prior
 
